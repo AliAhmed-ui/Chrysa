@@ -6,8 +6,8 @@ import os
 import time
 from pathlib import Path
 
-from PyQt6.QtCore import QByteArray, QPoint, QSize, Qt, QTimer, QUrl, pyqtSignal
-from PyQt6.QtGui import QAction, QDesktopServices, QKeySequence, QPainter, QShortcut
+from PyQt6.QtCore import QByteArray, QEasingCurve, QPoint, QSize, Qt, QTimer, QUrl, QVariantAnimation, pyqtSignal
+from PyQt6.QtGui import QAction, QDesktopServices, QKeySequence, QPainter, QPixmap, QShortcut
 from PyQt6.QtWidgets import (
     QButtonGroup,
     QFileDialog,
@@ -40,6 +40,9 @@ from .images import ImageLoader
 from .pages import GridPage, HomePage, MovieDetailPage, SearchPage, ShowPage
 from .player import PlayerPage
 from .services import DetailsWorker, IntroService, ScanWorker, SubtitleWorker, ThumbnailService, UpdateWorker
+from .somnium_page import SomniumPage
+from .somnium_service import SomniumService
+from .somnium_settings import SomniumSettingsDialog
 from .toggle import ModeSwitch
 from .widgets import BrandLabel, CardModel, MediaCard, movie_card, show_card
 
@@ -105,6 +108,58 @@ class NavButton(QPushButton):
     def resizeEvent(self, event) -> None:
         super().resizeEvent(event)
         self._place_count()
+
+
+class Crossfade(QWidget):
+    """A still of the destination being left, fading out over the one arriving.
+
+    One grab when the destination changes, then only opacity: nothing is laid out or re-rendered while it
+    runs, and a new switch simply replaces the still (so rapid switching never queues animations)."""
+
+    def __init__(self, parent: QWidget) -> None:
+        super().__init__(parent)
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+        self.hide()
+        self._still: QPixmap | None = None
+        self._opacity = 0.0
+        self._animation = QVariantAnimation(self)
+        self._animation.setStartValue(1.0)
+        self._animation.setEndValue(0.0)
+        self._animation.setEasingCurve(QEasingCurve.Type.OutCubic)
+        self._animation.valueChanged.connect(self._step)
+        self._animation.finished.connect(self._done)
+
+    def start(self, still: QPixmap, area) -> None:
+        if theme.reduced_motion() or still.isNull():
+            return
+        self._animation.stop()
+        self._still = still
+        self.setGeometry(area)
+        self._opacity = 1.0
+        self.raise_()
+        self.show()
+        self._animation.setDuration(theme.ms(200))
+        self._animation.start()
+
+    @property
+    def running(self) -> bool:
+        return self.isVisible()
+
+    def _step(self, value) -> None:
+        self._opacity = float(value)
+        self.update()
+
+    def _done(self) -> None:
+        self.hide()
+        self._still = None
+
+    def paintEvent(self, _event) -> None:
+        if self._still is None:
+            return
+        painter = QPainter(self)
+        painter.setOpacity(self._opacity)
+        painter.drawPixmap(0, 0, self._still)
+        painter.end()
 
 
 class ActivityLog(QPlainTextEdit):
@@ -312,6 +367,7 @@ class MainWindow(QMainWindow):
         self.images = ImageLoader(self)
         self.thumbs = ThumbnailService(library, self)
         self.intros = IntroService(library, self)
+        self.somnium = SomniumService(library, self)
         self._scan: ScanWorker | None = None
         self._subtitle_fetch: SubtitleWorker | None = None
         self._details_fetch: DetailsWorker | None = None
@@ -322,6 +378,7 @@ class MainWindow(QMainWindow):
         self._rescan_queued = False
         self._return_to: QWidget | None = None
         self._before_search: QWidget | None = None
+        self._play_origin: QWidget | None = None  # the destination playback was started from
 
         self.setWindowTitle(APP_NAME)
         self.setMinimumSize(960, 640)  # the sidebar (with its open Activity log) needs about this much
@@ -368,6 +425,9 @@ class MainWindow(QMainWindow):
         self.download_page.changeFolderRequested.connect(self.change_download_dir)
         self.download_page.mediaAdmitted.connect(self._media_admitted)
         self.root.addWidget(self.download_page)
+        self.somnium_page = SomniumPage(self)
+        self.root.addWidget(self.somnium_page)
+        self.destinations = {"somnium": self.somnium_page, "veil": self.download_page, "chrysa": self.browser}
         self.mode_switch = ModeSwitch()
         self.mode_bar = QWidget()
         self.mode_bar.setObjectName("modeBar")
@@ -385,9 +445,11 @@ class MainWindow(QMainWindow):
         column.addWidget(self.root, 1)
         self.root.currentChanged.connect(lambda _i: self.mode_bar.setVisible(self.root.currentWidget() is not self.player))
         self.setCentralWidget(central)
+        self._crossfade = Crossfade(central)
 
         self.top_bar.navigate.connect(self.show_tab)
-        self.mode_switch.toggle.toggled.connect(self.set_library_mode)
+        self.mode_switch.destinationChanged.connect(self.show_destination)
+        self.somnium.logLine.connect(self.sidebar.activity.log)
         self.top_bar.searchChanged.connect(self._search)
         self.top_bar.rescanRequested.connect(lambda: self.rescan(manual=True))
         self.top_bar.addFolderRequested.connect(self.add_folder)
@@ -417,6 +479,8 @@ class MainWindow(QMainWindow):
 
         self.reload()
         self.show_tab("home")
+        # Somnium starts after the window is up and never on the way to it; it may take its time.
+        QTimer.singleShot(1500, self.somnium.start)
 
     # ---------------------------------------------------------- navigation
 
@@ -439,17 +503,35 @@ class MainWindow(QMainWindow):
         shortcut = QShortcut(QKeySequence("Ctrl+D"), self.download_page)
         shortcut.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
         shortcut.activated.connect(lambda: self.set_library_mode(True))
+        for number, key in enumerate(ModeSwitch.keys(), start=1):
+            shortcut = QShortcut(QKeySequence(f"Ctrl+{number}"), self)
+            shortcut.activated.connect(lambda key=key: self.root.currentWidget() is not self.player
+                                       and self.show_destination(key))
 
-    def set_library_mode(self, library: bool) -> None:
-        """Right (True): the standard interface. Left (False): Search & Download."""
-        self.mode_switch.toggle.set_checked_silently(library)
-        self.mode_switch.apply_theme()
-        if library:
-            self.root.setCurrentWidget(self.browser)
-        else:
-            self.root.setCurrentWidget(self.download_page)
+    def destination(self) -> str:
+        """The destination showing (or the one playback returns to): somnium | veil | chrysa."""
+        current = self.root.currentWidget()
+        if current is self.player:
+            current = self._play_origin or self.browser
+        return next((key for key, page in self.destinations.items() if page is current), "chrysa")
+
+    def show_destination(self, key: str) -> None:
+        """SOMNIUM, Veil or Chrysa. Pages are kept, never rebuilt: scroll positions, searches, the open
+        detail page and running downloads are exactly as they were left."""
+        self.mode_switch.set_destination(key)
+        target = self.destinations[key]
+        current = self.root.currentWidget()
+        if current is not target:
+            if current is not self.player and current.isVisible():
+                self._crossfade.start(current.grab(), self.root.geometry())
+            self.root.setCurrentWidget(target)
+        if key == "veil":
             self.ask_download_dir_if_needed()
             self.download_page.focus_search()
+
+    def set_library_mode(self, library: bool) -> None:
+        """Chrysa (True) or Veil (False): the two destinations that existed as Library and Browse."""
+        self.show_destination("chrysa" if library else "veil")
 
     def ask_download_dir_if_needed(self) -> None:
         """First time in Browse: ask where downloads should go (cancelling keeps ~/Downloads)."""
@@ -640,20 +722,46 @@ class MainWindow(QMainWindow):
 
     # ------------------------------------------------------------ playback
 
-    def play(self, media: Media, from_start: bool = False) -> None:
+    def play(self, media: Media, from_start: bool = False, start_at: float | None = None) -> None:
         fresh = self.library.media(media.id) or media  # the saved position may have moved on
         if not os.path.isfile(fresh.path):
             self.player.play(fresh, from_start)  # explains that the file is unavailable
             return
+        origin = self.root.currentWidget()
+        if origin is not self.player:
+            self._play_origin = origin
+        self._crossfade.hide()  # the video surface is a native window: nothing may fade over it
         self.root.setCurrentWidget(self.player)
-        if self.player.play(fresh, from_start):
+        if self.player.play(fresh, from_start, start_at):
             self.thumbs.pause()  # keep ffmpeg from competing with playback
+            self.somnium.set_playing(True)
         else:
-            self.root.setCurrentWidget(self.browser)
+            self.root.setCurrentWidget(self._play_origin or self.browser)
+
+    def play_at(self, media_id: int, seconds: float) -> None:
+        """Play a Library item from a moment (Somnium's frames); the existing player, the existing resume."""
+        media = self.library.media(media_id)
+        if media is None:
+            self._set_status("That title is no longer in your library.", 6000)
+            return
+        self.play(media, start_at=max(0.0, seconds))
+
+    def open_in_chrysa(self, media_id: int) -> None:
+        """Show a Library item's own page in Chrysa (Somnium never duplicates it)."""
+        media = self.library.media(media_id)
+        if media is None:
+            return
+        self.show_destination("chrysa")
+        self.open_details(media)
+
+    def show_somnium_settings(self) -> None:
+        SomniumSettingsDialog(self.somnium, self).exec()
 
     def _player_closed(self) -> None:
-        self.root.setCurrentWidget(self.browser)
+        origin, self._play_origin = self._play_origin, None
+        self.root.setCurrentWidget(origin if origin in self.destinations.values() else self.browser)
         self.thumbs.resume()
+        self.somnium.set_playing(False)
         self.reload(after_playback=True)
 
     # ------------------------------------------------------------- library
@@ -721,6 +829,7 @@ class MainWindow(QMainWindow):
             self.reload()
         queued = self.thumbs.queue_missing()
         self.intros.queue_missing()
+        self.somnium.sync()  # new arrivals (a scan, a Veil download) join Somnium's queue
         changes = []
         if summary.added:
             changes.append(f"{summary.added} new")
@@ -899,6 +1008,8 @@ class MainWindow(QMainWindow):
         menu.addAction(hardware)
         menu.setToolTipsVisible(True)
         menu.addSeparator()
+        menu.addAction("Somnium Settings…").triggered.connect(self.show_somnium_settings)
+        menu.addSeparator()
         menu.addAction(f"About {APP_NAME}").triggered.connect(self._about)
         menu.exec(position)
 
@@ -990,5 +1101,6 @@ class MainWindow(QMainWindow):
             self._subtitle_fetch.wait(5000)
         self.thumbs.stop()
         self.intros.stop()
+        self.somnium.shutdown()
         self.images.shutdown()
         super().closeEvent(event)

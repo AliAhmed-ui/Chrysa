@@ -409,8 +409,8 @@ class PlayerPage(QWidget):
     def is_active(self) -> bool:
         return self._media is not None
 
-    def play(self, media: Media, from_start: bool = False) -> bool:
-        """Start playing *media*, resuming where it was left unless ``from_start``."""
+    def play(self, media: Media, from_start: bool = False, start_at: float | None = None) -> bool:
+        """Start playing *media*, resuming where it was left unless ``from_start``, or at ``start_at`` seconds."""
         if not os.path.isfile(media.path):
             QMessageBox.warning(
                 self.window(), "Chrysa",
@@ -423,6 +423,9 @@ class PlayerPage(QWidget):
         self._finish_current()
 
         start = 0.0 if from_start else media.resume_position
+        if start_at is not None:  # a chosen moment (Somnium): kept clear of the very end
+            limit = media.total_duration - 2.0 if media.total_duration > 4.0 else start_at
+            start = max(0.0, min(float(start_at), limit))
         item = self._vlc.media_new_path(media.path)
         if start > 0:
             item.add_option(f":start-time={start:.3f}")
@@ -461,7 +464,10 @@ class PlayerPage(QWidget):
         self._seek.set_maximum(media.total_duration or 1.0)
         self._seek.set_value(start)
         self._update_time_label(start, media.total_duration)
-        self._flash(f"Resuming from {format_clock(start)}" if start > 0 else "")
+        if start_at is not None:
+            self._flash(f"Playing from {format_clock(start)}" if start > 0 else "")
+        else:
+            self._flash(f"Resuming from {format_clock(start)}" if start > 0 else "")
         self._set_play_icon(True)
         self._tick.start()
         self._saver.start()

@@ -11,16 +11,17 @@ under [When Chrysa uses the internet](#when-chrysa-uses-the-internet).
 ./run.sh
 ```
 
-That one command installs what is missing, builds the Python environment, adds
-**Chrysa** to your application launcher and starts the app. Later launches take the
+That one command installs what is missing, builds the Python environment, fetches
+[yt-dlp](https://github.com/yt-dlp/yt-dlp) for Paste Link, adds **Chrysa** to your application
+launcher and starts the app. Later launches take the
 same path and start in a fraction of a second.
 
 ## When Chrysa uses the internet
 
-Browsing, playing, resuming, searching and scanning your library never touch the network.
-Chrysa goes online only:
+Browsing, playing, resuming, searching and scanning your library never touch the network, and neither
+does anything in **SOMNIUM**. Chrysa goes online only:
 
-1. **In Browse** (search, or Paste Link), and only after you press *Allow Internet Access*.
+1. **In Veil** (search, or Paste Link), and only after you press *Allow Internet Access*.
 2. **When you press *Fetch Subtitles*** (subtitles are searched online and saved next to the video).
 3. **When you press *Fetch Details*** (plots, ratings and artwork from TVMaze and Wikipedia;
    only titles are sent).
@@ -28,6 +29,50 @@ Chrysa goes online only:
    [Updating](#updating)). You can turn the automatic update off in *More ▸ Update Automatically*.
 
 Nothing else is sent anywhere, and there are no accounts, API keys or analytics.
+
+## Three destinations
+
+The control at the top of the window has three parts:
+
+| | |
+| --- | --- |
+| **SOMNIUM** | what Chrysa has learned about your films and episodes by studying them on this computer (below) |
+| **Veil** | search and download: everything that used to be called *Browse* |
+| **Chrysa** | your library and the player: everything that used to be called *Library* |
+
+Chrysa still opens in Chrysa. `Ctrl+1`, `Ctrl+2`, `Ctrl+3` jump to each, and `Ctrl+D` flips between Veil
+and Chrysa as before. Switching never restarts a download, a search, an analysis or the page you were on.
+
+## SOMNIUM
+
+SOMNIUM studies the videos already in your library, **locally**, and shows you your collection through
+its pictures rather than its posters. Nothing is uploaded and no account, key or model download is
+involved.
+
+- **Frames that say something.** For every movie and episode, Somnium's analysis engine samples moments
+  across the runtime (skipping logos and credits), measures each picture (exposure, contrast, sharpness,
+  colour, letterbox bars) and rejects black, washed-out, faded and blurred ones. It keeps the best
+  distinct few (12 for a film, 6 for an episode) and makes one full-screen-sized picture of the very best.
+- **The destination.** A full-bleed hero of the best frames across your library, *Recently studied*
+  titles, and *Moments*: click any frame to play the film from that second in Chrysa's player. A title
+  opens its own contact sheet of frames in order, each with its palette and timecode.
+- **Spoiler protection** (on by default): for anything you have not finished, frames come only from early
+  on, or from before where you stopped. A title's sheet tells you how many are hidden.
+- **It stays out of your way.** Analysis pauses the moment you start watching something, while the
+  computer is busy, hot or low on memory, and on battery unless you are away. It never runs as a resident
+  process: the engine starts when there is work and exits when there is none. Modes: *Automatic*
+  (default), *Idle Only*, *Balanced*, *Performance*, *Paused*, in *More ▸ Somnium Settings…*, which also
+  shows the queue, storage used, and lets you analyse again or clear everything Somnium made.
+- **What arrives through Veil** is studied once it has passed validation and entered the library; files
+  in quarantine never are. Renamed or moved files keep what was learned about them; two copies of one
+  film are studied once.
+- **The engine** (`native/somnium-worker`, C++23) is built by `./run.sh` when `cmake` and a C++ compiler
+  are installed (`sudo apt install cmake ninja-build g++`; about 10 seconds). Without it, Chrysa and Veil
+  work exactly as before and SOMNIUM offers to build it. It needs the same `ffmpeg` Chrysa already uses.
+
+What exists today and what comes next (scene and dialogue search, atmospheres, cinematic DNA,
+recommendations, playback intelligence) is tracked in [`progress.md`](progress.md); the design is in
+[`docs/`](docs/SOMNIUM_ARCHITECTURE.md).
 
 ## What it does
 
@@ -79,9 +124,8 @@ Nothing else is sent anywhere, and there are no accounts, API keys or analytics.
   the same folder and progress is merged silently after every scan (*Rescan Library*)
   (newest wins; entries are matched by title and season/episode, not file path).
   *Change log location* in the sidebar moves it.
-- **Browse (Search & Download)** — the switch at the top of the window. Right (default) is
-  the normal offline library; left opens Browse. Nothing touches the network until you press
-  *Allow Internet Access*. The first time, Chrysa asks where to save downloads (*Change download
+- **Veil (Search & Download)** — the middle of the control at the top of the window (formerly *Browse*).
+  Nothing touches the network until you press *Allow Internet Access*. The first time, Chrysa asks where to save downloads (*Change download
   folder* changes it). Only download what you have the right to.
   - **Search.** YTS, The Pirate Bay, 1337x, LimeTorrents, EZTV, Nyaa, SubsPlease and the Internet Archive
     are asked in parallel, each with its own timeout (`chrysa/bd.py` + `chrysa/sources.py`; `bd.py` also works
@@ -93,6 +137,9 @@ Nothing else is sent anywhere, and there are no accounts, API keys or analytics.
     download folder as a search result. The engine is the **local yt-dlp checkout** (`../yt-dlp` next to the
     Chrysa folder, or `CHRYSA_YTDLP_DIR`), imported by `chrysa/ytdlp.py`; no global `yt-dlp`, pip copy or
     online service is used, and the link is passed through yt-dlp's Python API, never through a shell.
+    `./run.sh` clones it there the first time if it is missing
+    (`git clone --depth 1 https://github.com/yt-dlp/yt-dlp.git ../yt-dlp`) and never updates it by itself;
+    when a site stops working, update it with `git -C ../yt-dlp pull`.
     If an attempt fails, `chrysa/linkdl.py` reads *why* and makes at most three deliberate retries: a patient
     retry for flaky connections, IPv4 (or IPv6) when the error is an address-family problem, the proxy you
     entered, your browser's sign-in (read locally by yt-dlp, never copied or shown) when a login is needed,
@@ -131,7 +178,7 @@ Nothing else is sent anywhere, and there are no accounts, API keys or analytics.
     (average and peak). A download that genuinely stalls with no peers early on switches, at most twice, to
     an equivalent release. Unfinished downloads are saved when you quit and resume where they left off
     after *Allow Internet Access*. Downloading uses `aria2` (installed by `run.sh`) or the `libtorrent`
-    Python bindings. Ctrl+D flips between the two modes.
+    Python bindings. Ctrl+D flips between Veil and Chrysa.
   - **Quarantine and validation.** Downloads land in a hidden `.chrysa-incoming` folder inside the download
     folder. When finished, the actual files are checked, not their names (`chrysa/validate.py`): unwanted
     files are removed; any file whose bytes are a program rejects the download; every video must carry a real
@@ -148,6 +195,13 @@ Nothing else is sent anywhere, and there are no accounts, API keys or analytics.
 
 Install Chrysa with `git clone https://github.com/AliAhmed-ui/Chrysa.git` (not the ZIP
 download) and it keeps itself up to date:
+
+```
+git clone https://github.com/AliAhmed-ui/Chrysa.git
+git clone --depth 1 https://github.com/yt-dlp/yt-dlp.git   # optional: ./run.sh does this if it is missing
+cd Chrysa && ./run.sh
+```
+
 
 - **Once a day**, a few seconds after the window opens, Chrysa asks GitHub whether a newer
   version exists. If so it installs it by itself and tells you in the status line and the
@@ -212,7 +266,8 @@ window). `run.sh` installs these when they are missing and asks for `sudo` only 
 | Qt platform plugin | `libxcb-cursor0` | `xcb-util-cursor` | `xcb-util-cursor` |
 
 Python packages (installed into `.venv`): PyQt6, python-vlc, guessit, and `curl_cffi` (Paste Link's browser
-impersonation). Paste Link also needs the yt-dlp checkout next to the Chrysa folder (see Browse).
+impersonation). Paste Link also needs the yt-dlp checkout next to the Chrysa folder, which `run.sh` clones with
+`git` (see Veil). SOMNIUM's engine optionally needs `cmake` and a C++23 compiler (g++ 13+ or clang 17+) to build.
 
 `run.sh` options: `--setup-only` (prepare everything, do not start),
 `--skip-system-deps` (never touch system packages), and any Chrysa option below.
@@ -232,6 +287,8 @@ impersonation). Paste Link also needs the yt-dlp checkout next to the Chrysa fol
 | `~/.local/share/chrysa/chrysa.db` | library, watch progress, settings (SQLite) |
 | `~/.local/share/chrysa/thumbnails/` | cached frame grabs |
 | `~/.local/share/chrysa/metadata/` | posters, backdrops and episode stills from *Fetch Details* |
+| `~/.local/share/chrysa/somnium.db` | SOMNIUM's analysis queue and results (separate from the library database) |
+| `~/.local/share/chrysa/somnium/frames/` | the frames SOMNIUM chose (*Clear Somnium Cache* deletes them) |
 | `~/.local/share/chrysa/chrysa.log` | output of the last launch from the app menu |
 | `~/.local/share/applications/chrysa.desktop` | launcher entry (rewritten by `run.sh`) |
 
@@ -272,7 +329,7 @@ image with the same name as an episode next to it.
 
 ```
 chrysa/
-  search.py      Browse search pipeline        downloads.py   background torrent client + monitor
+  search.py      Veil search pipeline          downloads.py   background torrent client + monitor
   bd.py          torrent sites (fetch/parse)   sources.py     source adapters, contract, health
   ranking.py     release tags, safety, scores  validate.py    file checks before the Library
   acquire.py     quarantine → Library glue     history.py     source health + download history
@@ -285,7 +342,13 @@ chrysa/
   thumbnails.py  ffmpeg frame grabs            subtitles.py   external subtitle discovery
   models.py      data objects, formatting      metadata.py   TVMaze/Wikipedia plots, art
   cli.py / app.py  entry points
-  ui/            theme, icons, cards, pages, player, main window
+  somnium/       SOMNIUM: store.py (somnium.db), engine.py (coordinator), worker.py (protocol),
+                 resources.py (when it may work), native.py (find/build the worker)
+  ui_apple/      the active GUI: theme, toggle (SOMNIUM | Veil | Chrysa), pages, player, main window,
+                 somnium_page.py, somnium_service.py, somnium_settings.py
+  ui/            the original neon GUI (not used unless design.py selects it)
+native/somnium-worker/  C++23 analysis worker (CMake); its unit tests: build/somnium-worker-tests
+docs/          SOMNIUM_*.md: architecture, analysis, UI, performance, testing, models
 tests/           unit tests for the core, plus an offscreen smoke test of the browsing UI
 ```
 

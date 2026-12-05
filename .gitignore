@@ -20,3 +20,6 @@ android/.gradle/
 android/build/
 android/app/build/
 android/local.properties
+
+# Somnium's native worker build (run.sh builds it)
+native/somnium-worker/build/

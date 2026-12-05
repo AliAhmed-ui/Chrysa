@@ -7,7 +7,8 @@
 #      missing); Windows 10/11 (Git Bash/MSYS2/Cygwin, or run.bat) gets Python, VLC,
 #      FFmpeg and aria2 (the torrent engine for Browse) installed with winget. All missing
 #      Linux packages go in one command, so sudo asks for the password once.
-#   2. creates .venv and installs requirements.txt (re-checked on every launch)
+#   2. creates .venv and installs requirements.txt (re-checked on every launch); clones yt-dlp (the
+#      Paste Link engine) next to the Chrysa folder if it is not there yet
 #   3. Linux: installs the Chrysa icon and ~/.local/share/applications/chrysa.desktop
 #      Windows: adds a Chrysa shortcut to the Start menu
 #   4. starts Chrysa (Linux: on X11/XWayland, QT_QPA_PLATFORM=xcb)
@@ -407,9 +408,48 @@ check_libvlc() {
     fi
 }
 
+build_somnium_worker() {
+    # Somnium's native analysis engine (native/somnium-worker, C++23). Built from the source in this
+    # folder when CMake and a C++ compiler are already installed, and again when an update changes it.
+    # Never installs anything and never stops Chrysa from starting: without it, Somnium says so.
+    (( IS_WINDOWS )) && return 0
+    "$VENV_PY" -c 'import sys; from chrysa.somnium import native; sys.exit(0 if native.needs_build() else 1)' 2>/dev/null \
+        || return 0
+    if ! command -v cmake >/dev/null 2>&1 || ! { command -v c++ || command -v g++ || command -v clang++; } >/dev/null 2>&1; then
+        warn "Somnium's analysis engine is not built (needs cmake and g++: sudo apt install cmake ninja-build g++). Chrysa and Veil work without it."
+        return 0
+    fi
+    log "Building Somnium's analysis engine…"
+    "$VENV_PY" -m chrysa.somnium.native --build-if-needed >/dev/null 2>&1 \
+        || warn "Somnium's analysis engine did not build; Settings ▸ Somnium shows why. Chrysa and Veil work without it."
+}
+
+ensure_ytdlp() {
+    # Veil's Paste Link imports the yt-dlp *source checkout* next to the Chrysa folder (chrysa/ytdlp.py),
+    # never a pip or system copy. Clone it once if it is missing; it is never updated behind your back
+    # (update it with:  git -C ../yt-dlp pull). CHRYSA_YTDLP_DIR points somewhere else instead.
+    local target="${CHRYSA_YTDLP_DIR:-$(dirname -- "$APP_DIR")/yt-dlp}"
+    [[ -f "$target/yt_dlp/__init__.py" ]] && return 0
+    if [[ -n "${CHRYSA_YTDLP_DIR:-}" ]]; then
+        warn "CHRYSA_YTDLP_DIR=$CHRYSA_YTDLP_DIR does not contain a yt-dlp checkout: Paste Link will not work."
+        return 0
+    fi
+    if [[ -e "$target" ]]; then
+        warn "$target exists but is not a yt-dlp checkout; leaving it alone. Paste Link needs one there."
+        return 0
+    fi
+    if ! command -v git >/dev/null 2>&1; then
+        warn "git is not installed, so yt-dlp (Paste Link's engine) could not be fetched. Install git and run ./run.sh again."
+        return 0
+    fi
+    log "Fetching yt-dlp (the Paste Link engine) into $target…"
+    git clone --quiet --depth 1 https://github.com/yt-dlp/yt-dlp.git "$target" \
+        || warn "Could not clone yt-dlp (offline?). Paste Link will work once it is there: run ./run.sh again."
+}
+
 check_aria2() {
     command -v aria2c >/dev/null 2>&1 \
-        || warn "aria2c was not found: downloads in Browse need it. Install aria2 with your package manager (or winget install aria2.aria2)."
+        || warn "aria2c was not found: downloads in Veil need it. Install aria2 with your package manager (or winget install aria2.aria2)."
 }
 
 check_ffmpeg() {
@@ -577,10 +617,12 @@ if [[ "$SKIP_SYSTEM_DEPS" != 1 ]]; then
     ensure_system_dependencies
 fi
 ensure_virtualenv
+ensure_ytdlp
 check_libvlc
 check_ffmpeg
 check_aria2
 check_qt
+build_somnium_worker
 install_desktop_integration
 ask_desktop_shortcut
 

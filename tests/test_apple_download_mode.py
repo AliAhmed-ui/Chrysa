@@ -244,13 +244,13 @@ class ModeSwitch(LibraryCase):
         window.show()
         self.assertIs(window.root.currentWidget(), window.browser)
         toggle = window.mode_switch.toggle
-        self.assertTrue(toggle.isChecked())  # right = Library (default)
-        toggle.click()  # to the left = Browse
+        self.assertEqual(toggle.label(toggle.index()), "Chrysa")  # the Library is where Chrysa opens
+        toggle.set_index(1)  # Veil (search & download)
         self.assertIs(window.root.currentWidget(), window.download_page)
         self.assertEqual(dialog.call_count, 1)  # first visit asks where to download...
         self.assertEqual(window.download_page.client.directory, Path(picked))
         self.assertEqual(self.library.setting("download.dir"), picked)
-        toggle.click()  # back to the right
+        toggle.set_index(2)  # back to Chrysa
         self.assertIs(window.root.currentWidget(), window.browser)
         window.set_library_mode(False)
         self.assertEqual(dialog.call_count, 1)  # ...and never again
@@ -259,9 +259,9 @@ class ModeSwitch(LibraryCase):
         window.download_page.folder_button.click()
         self.assertEqual(window.download_page.client.directory, Path(other))
         self.assertEqual(self.library.setting("download.dir"), other)
-        self.assertFalse(toggle.isChecked())
+        self.assertEqual(toggle.index(), 1)
         window.set_library_mode(True)
-        self.assertTrue(toggle.isChecked())
+        self.assertEqual(toggle.index(), 2)
 
 
 if __name__ == "__main__":
