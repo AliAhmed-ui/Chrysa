@@ -1,4 +1,4 @@
-"""The main window: sidebar, browsing pages and the player, wired together."""
+"""The main window: editorial navigation, browsing pages and the player, wired together."""
 
 from __future__ import annotations
 
@@ -6,11 +6,15 @@ import os
 import time
 from pathlib import Path
 
-from PyQt6.QtCore import QByteArray, QEasingCurve, QPoint, QSize, Qt, QTimer, QUrl, QVariantAnimation, pyqtSignal
+from PyQt6.QtCore import (
+    QByteArray, QEvent, QEasingCurve, QPoint, QProcess, QRect, QSize, Qt, QTimer, QUrl, QVariantAnimation, pyqtSignal,
+)
 from PyQt6.QtGui import QAction, QDesktopServices, QKeySequence, QPainter, QPixmap, QShortcut
 from PyQt6.QtWidgets import (
-    QButtonGroup,
+    QApplication,
+    QDialog,
     QFileDialog,
+    QGridLayout,
     QHBoxLayout,
     QLabel,
     QLineEdit,
@@ -26,25 +30,34 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
-from .. import __version__
+from .. import __version__, posters
 from ..config import APP_NAME, default_media_dir
 from ..library import Library
 from ..models import Media, ScanSummary, Show, format_clock
-from ..updater import AUTO_SETTING, AVAILABLE, BLOCKED, CURRENT, DISABLE_ENV, LAST_CHECK_SETTING, UPDATED, UpdateResult, due
-from . import icons, theme
+from ..updater import (
+    APP_ROOT, AUTO_SETTING, AVAILABLE, BLOCKED, CURRENT, DISABLE_ENV, FAILED, LAST_CHECK_SETTING, REPO_URL, RESTARTED_ENV,
+    UPDATED, UpdateResult, restart_command,
+)
+from . import icons, notify, theme
 from .analytics import AnalyticsDashboardWidget
+from .cinema_details import CinemaDetails, PersonalCurator
+from .cinema_preview import CinemaPreview
 from .dialogs import FoldersDialog
 from ..downloads import DEFAULT_DIR as DEFAULT_DOWNLOAD_DIR
 from .download_view import DownloadPage
+from .favourite_moments import FavouriteMoments, SaveMoment
 from .images import ImageLoader
-from .pages import GridPage, HomePage, MovieDetailPage, SearchPage, ShowPage
+from .pages import HomePage, MovieDetailPage, SearchPage, ShowPage
 from .player import PlayerPage
-from .services import DetailsWorker, IntroService, ScanWorker, SubtitleWorker, ThumbnailService, UpdateWorker
+from .services import (
+    DetailsWorker, IntroService, PosterService, ScanWorker, SubtitleWorker, ThumbnailService, UpdateWorker,
+    YtdlpUpdateWorker,
+)
 from .somnium_page import SomniumPage
 from .somnium_service import SomniumService
 from .somnium_settings import SomniumSettingsDialog
 from .toggle import ModeSwitch
-from .widgets import BrandLabel, CardModel, MediaCard, movie_card, show_card
+from .widgets import BrandLabel, CardModel, MediaCard
 
 
 def _removable_media_root() -> str | None:
@@ -76,40 +89,6 @@ class ElidedLabel(QLabel):
         painter.end()
 
 
-class NavButton(QPushButton):
-    """A sidebar row: accent-coloured icon, label and (optionally) a count on the right."""
-
-    def __init__(self, icon_name: str, text: str, parent: QWidget | None = None) -> None:
-        super().__init__(text, parent)
-        self.setObjectName("navButton")
-        self.setCheckable(True)
-        self._icon_name = icon_name
-        self.apply_theme()
-        self.setIconSize(QSize(16, 16))
-        self.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.setFocusPolicy(Qt.FocusPolicy.TabFocus)
-        self.setFixedHeight(32)
-        self._count = QLabel(self)
-        self._count.setObjectName("navCount")
-        self._count.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
-
-    def apply_theme(self) -> None:
-        self.setIcon(icons.icon(self._icon_name, theme.ACCENT if theme.FLAT else theme.ACCENT))
-
-    def set_count(self, count: int | None) -> None:
-        self._count.setText("" if count is None else str(count))
-        self._count.setVisible(count is not None)
-        self._count.adjustSize()
-        self._place_count()
-
-    def _place_count(self) -> None:
-        self._count.move(self.width() - self._count.width() - 12, (self.height() - self._count.height()) // 2)
-
-    def resizeEvent(self, event) -> None:
-        super().resizeEvent(event)
-        self._place_count()
-
-
 class Crossfade(QWidget):
     """A still of the destination being left, fading out over the one arriving.
 
@@ -138,7 +117,7 @@ class Crossfade(QWidget):
         self._opacity = 1.0
         self.raise_()
         self.show()
-        self._animation.setDuration(theme.ms(200))
+        self._animation.setDuration(theme.ms("slow"))
         self._animation.start()
 
     @property
@@ -184,178 +163,129 @@ class ActivityLog(QPlainTextEdit):
         bar.setValue(bar.maximum())
 
 
-class Sidebar(QWidget):
-    """Wordmark, search, section navigation and library actions (the macOS source-list pattern)."""
+class Header(QWidget):
+    """Shared navigation with contextual search and activity."""
 
-    navigate = pyqtSignal(str)  # "home" | "movies" | "shows"
+    searchRequested = pyqtSignal()
     searchChanged = pyqtSignal(str)
-    rescanRequested = pyqtSignal()
-    subtitlesRequested = pyqtSignal()
-    detailsRequested = pyqtSignal()
-    analyticsRequested = pyqtSignal()
-    analyticsToggled = pyqtSignal(bool)
-    addFolderRequested = pyqtSignal()
     menuRequested = pyqtSignal(QPoint)
-    themeRequested = pyqtSignal()
+    libraryToolsRequested = pyqtSignal(QPoint)
 
-    SECTIONS = (
-        ("home", "library", "Library"),
-        ("movies", "film", "Movies"),
-        ("shows", "tv", "TV Shows"),
-    )
-
-    def __init__(self, parent: QWidget | None = None) -> None:
-        super().__init__(parent)
-        self.setObjectName("sidebar")
-        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
-        self.setFixedWidth(theme.SIDEBAR_WIDTH)
+    def __init__(self, mode_switch: ModeSwitch) -> None:
+        super().__init__()
+        self.setObjectName("modeBar")
+        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground)
 
         self.search = QLineEdit()
         self.search.setObjectName("searchBox")
-        self.search.setPlaceholderText("Search")
+        self.search.setAccessibleName("Search your library")
+        self.search.setPlaceholderText("Search your library")
         self.search.setClearButtonEnabled(True)
-        self.search.setFocusPolicy(Qt.FocusPolicy.ClickFocus)  # no focus ring on launch; "/" and Ctrl+F still jump here
-        self._search_icon = self.search.addAction(
-            icons.icon("search", theme.TEXT_MUTED), QLineEdit.ActionPosition.LeadingPosition
-        )
-        self._debounce = QTimer(self)
-        self._debounce.setSingleShot(True)
-        self._debounce.setInterval(160)
+        self.search.addAction(icons.icon("search", theme.TEXT_MUTED), QLineEdit.ActionPosition.LeadingPosition)
+        self.search.setMinimumHeight(38)
+        self.search.setMaximumWidth(620)
+        self._debounce = QTimer(self, singleShot=True, interval=160)
         self._debounce.timeout.connect(lambda: self.searchChanged.emit(self.search.text()))
         self.search.textChanged.connect(lambda _text: self._debounce.start())
 
-        self._tabs = QButtonGroup(self)
-        self._tabs.setExclusive(True)
-        self._buttons: dict[str, NavButton] = {}
+        self.library_tools_button = QToolButton()
+        self.library_tools_button.setText("Library tools")
+        self.library_tools_button.setObjectName("textTool")
+        self.library_tools_button.setFixedHeight(38)
+        self.library_tools_button.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.library_tools_button.clicked.connect(lambda: self.libraryToolsRequested.emit(
+            self.library_tools_button.mapToGlobal(self.library_tools_button.rect().bottomRight())))
 
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(12, 20, 12, 12)
-        layout.setSpacing(2)
-        layout.addWidget(BrandLabel())
-        layout.addSpacing(10)
-        layout.addWidget(self.search)
-        layout.addSpacing(14)
-        for key, icon_name, text in self.SECTIONS:
-            button = NavButton(icon_name, text)
-            button.clicked.connect(lambda _checked=False, k=key: self.navigate.emit(k))
-            self._tabs.addButton(button)
-            self._buttons[key] = button
-            layout.addWidget(button)
-        layout.addSpacing(16)
-        layout.addWidget(self._group("Tools"))
-        self.fetch_subtitles = self._action(
-            "download", "Fetch Subtitles", "Download missing English subtitles for your movies and episodes"
-        )
-        self.fetch_subtitles.clicked.connect(self.subtitlesRequested)
-        layout.addWidget(self.fetch_subtitles)
-        self.fetch_details = self._action(
-            "info", "Fetch Details", "Download plots, ratings and artwork for your movies, shows and episodes"
-        )
-        self.fetch_details.clicked.connect(self.detailsRequested)
-        layout.addWidget(self.fetch_details)
-        self.online_notice = QLabel("Notice: Using these tools requires internet access.")
-        self.online_notice.setObjectName("onlineNotice")
-        self.online_notice.setWordWrap(True)
-        self.online_notice.setContentsMargins(10, 2, 6, 6)
-        layout.addWidget(self.online_notice)
-        self.analytics = self._action(
-            "chart", "Watch Analytics", "See how much you watch: hours, favourites and completion rate"
-        )
-        self.analytics.clicked.connect(self.analyticsRequested)
-        self.analytics_toggle = QPushButton("On")
-        self.analytics_toggle.setObjectName("analyticsToggle")
-        self.analytics_toggle.setCheckable(True)
-        self.analytics_toggle.setChecked(True)
-        self.analytics_toggle.setFixedSize(38, 20)
-        self.analytics_toggle.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.analytics_toggle.setToolTip("Turn Watch Analytics on or off")
-        self.analytics_toggle.toggled.connect(self._style_analytics_toggle)
-        self.analytics_toggle.toggled.connect(self.analyticsToggled)
-        inner = QHBoxLayout(self.analytics)
-        inner.setContentsMargins(0, 0, 8, 0)
-        inner.addStretch(1)
-        inner.addWidget(self.analytics_toggle)
-        self._style_analytics_toggle(True)
-        layout.addWidget(self.analytics)
-        layout.addStretch(1)
+        self.search_button = self._tool("search", "Search (Ctrl+F)")
+        self.search_button.clicked.connect(self.searchRequested)
+        self.activity_button = self._tool("clock", "Activity")
+        self.activity_button.clicked.connect(self._show_activity)
+        self.settings_button = self._tool("settings", "Settings")
+        self.settings_button.clicked.connect(lambda: self.menuRequested.emit(
+            self.settings_button.mapToGlobal(self.settings_button.rect().bottomRight())))
+        tools = QHBoxLayout()
+        tools.setSpacing(6)
+        for button in (self.library_tools_button, self.search_button, self.activity_button, self.settings_button):
+            tools.addWidget(button)
 
-        self.activity = ActivityLog()
-        self.activity_toggle = self._action("chevron-right", "Activity", "Show what Chrysa has been doing in the background")
-        self.activity_toggle.setCheckable(True)
-        self.activity_toggle.toggled.connect(self._show_activity)
-        self.activity_toggle.setChecked(True)  # open by default, so update and scan notices are seen
-        layout.addWidget(self.activity_toggle)
-        layout.addWidget(self.activity)
+        wordmark = BrandLabel("Chrysa")
+        bar = QGridLayout()
+        bar.setColumnStretch(0, 1)
+        bar.setColumnStretch(2, 1)
+        bar.setColumnMinimumWidth(0, 142)
+        bar.setColumnMinimumWidth(2, 142)
+        bar.addWidget(wordmark, 0, 0, Qt.AlignmentFlag.AlignLeft)
+        bar.addWidget(mode_switch, 0, 1, Qt.AlignmentFlag.AlignCenter)
+        bar.addLayout(tools, 0, 2, Qt.AlignmentFlag.AlignRight)
+
+        self.search_tray = QWidget()
+        tray = QHBoxLayout(self.search_tray)
+        tray.setContentsMargins(0, 5, 0, 4)
+        tray.addStretch(1)
+        tray.addWidget(self.search, 3)
+        self.close_search_button = self._tool("close", "Close library search")
+        self.close_search_button.clicked.connect(self.close_search)
+        tray.addWidget(self.close_search_button)
+        tray.addStretch(1)
+        self.search_tray.hide()
 
         self.status = ElidedLabel()
         self.status.setObjectName("statusLabel")
-        self.status.setContentsMargins(10, 0, 0, 0)
-        self.status.setAlignment(Qt.AlignmentFlag.AlignLeft)
-        layout.addWidget(self.status)
+        self.status.hide()
+        self.activity = ActivityLog()
+        self.activity.setMaximumHeight(260)
+        self.activity.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        self.activity_drawer = QDialog(self, Qt.WindowType.Popup)
+        self.activity_drawer.setObjectName("activityDrawer")
+        self.activity_drawer.setAccessibleName("Activity")
+        self.activity_drawer.resize(460, 282)
+        panel = QVBoxLayout(self.activity_drawer)
+        panel.setContentsMargins(18, 12, 18, 16)
+        title = QLabel("Activity")
+        title.setObjectName("sectionTitle")
+        panel.addWidget(title)
+        panel.addWidget(self.activity, 1)
 
-        self.rescan = self._action("refresh", "Rescan Library", "Look for new, moved and deleted videos (F5)")
-        self.rescan.clicked.connect(self.rescanRequested)
-        folders = self._action("folder", "Add Folders", "Add a folder of movies or TV shows to the library")
-        folders.clicked.connect(self.addFolderRequested)
-        self.theme_button = self._action("palette", "", "Change Theme (Ctrl+T)")
-        self.theme_button.clicked.connect(self.themeRequested)
-        self.set_theme_name(theme.manager.get_theme_name())
-        more = self._action("more", "More", "Settings and About")
-        more.clicked.connect(lambda: self.menuRequested.emit(more.mapToGlobal(QPoint(more.width(), 0))))
-        for button in (self.rescan, folders, self.theme_button, more):
-            layout.addWidget(button)
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(theme.EDITORIAL_GUTTER, 12, theme.EDITORIAL_GUTTER, 11)
+        layout.setSpacing(4)
+        layout.addLayout(bar)
+        layout.addWidget(self.search_tray)
+        layout.addWidget(self.status, 0, Qt.AlignmentFlag.AlignRight)
 
-    def _group(self, text: str) -> QLabel:
-        label = QLabel(text)
-        label.setObjectName("groupLabel")
-        label.setFixedHeight(22)
-        return label
-
-    def _show_activity(self, shown: bool) -> None:
-        self.activity.setVisible(shown)
-        self.activity_toggle.setProperty("iconName", "chevron-down" if shown else "chevron-right")
-        self.activity_toggle.setIcon(icons.icon("chevron-down" if shown else "chevron-right", theme.ICON_IDLE))
-
-    def _action(self, icon_name: str, text: str, tip: str) -> QPushButton:
-        button = QPushButton(text)
-        button.setObjectName("sidebarAction")
-        button.setProperty("iconName", icon_name)
-        button.setIcon(icons.icon(icon_name, theme.ICON_IDLE, theme.ICON_DISABLED))
-        button.setIconSize(QSize(16, 16))
-        button.setToolTip(tip)
+    @staticmethod
+    def _tool(icon_name: str, name: str) -> QToolButton:
+        button = QToolButton()
+        button.setIcon(icons.icon(icon_name, theme.TEXT_SOFT))
+        button.setIconSize(QSize(19, 19))
+        button.setFixedSize(40, 38)
+        button.setAccessibleName(name)
+        button.setToolTip(name)
         button.setCursor(Qt.CursorShape.PointingHandCursor)
         return button
 
-    def _style_analytics_toggle(self, on: bool) -> None:
-        self.analytics_toggle.setText("On" if on else "Off")
-        colours = (theme.ACCENT, theme.ON_ACCENT) if on else (theme.SURFACE_RAISED, theme.TEXT_MUTED)
-        self.analytics_toggle.setStyleSheet(
-            f"QPushButton {{ background: {colours[0]}; color: {colours[1]}; border: none; border-radius: 10px;"
-            f" font-size: {theme.TYPE['caption'][0]}px; font-weight: 600; padding: 0; }}"
-        )
+    def set_status(self, text: str) -> None:
+        self.status.setText(text)
+        self.status.setVisible(bool(text))
 
-    def set_theme_name(self, name: str) -> None:
-        self.theme_button.setText(f"Appearance: {name}")
-        self.theme_button.setToolTip(f"Appearance: {name} - click to change (Ctrl+T)")
+    def _show_activity(self) -> None:
+        if self.activity_drawer.isVisible():
+            self.activity_drawer.close()
+            return
+        end = self.activity_button.mapToGlobal(self.activity_button.rect().bottomRight())
+        self.activity_drawer.move(end - QPoint(self.activity_drawer.width(), -8))
+        self.activity_drawer.show()
 
-    def apply_theme(self) -> None:
-        self._search_icon.setIcon(icons.icon("search", theme.TEXT_MUTED))
-        self._style_analytics_toggle(self.analytics_toggle.isChecked())
-        for button in self.findChildren(QPushButton, "sidebarAction"):
-            name = button.property("iconName")
-            if name:
-                button.setIcon(icons.icon(name, theme.ICON_IDLE, theme.ICON_DISABLED))
+    def open_search(self) -> None:
+        self.search_tray.show()
+        self.search.setFocus()
+        self.search.selectAll()
 
-    def set_counts(self, counts: dict[str, int | None]) -> None:
-        for key, count in counts.items():
-            self._buttons[key].set_count(count)
+    def close_search(self) -> None:
+        self.search.clear()
+        self.search_tray.hide()
+        self.search_button.setFocus()
 
-    def set_active(self, key: str | None) -> None:
-        """Highlight a section, or none when a detail or search page is showing."""
-        self._tabs.setExclusive(False)
-        for name, button in self._buttons.items():
-            button.setChecked(name == key)
-        self._tabs.setExclusive(True)
 
 DOWNLOAD_DIR_SETTING = "download.dir"
 
@@ -368,10 +298,15 @@ class MainWindow(QMainWindow):
         self.thumbs = ThumbnailService(library, self)
         self.intros = IntroService(library, self)
         self.somnium = SomniumService(library, self)
+        self.posters = PosterService(library, self)
+        self._poster_waiting: list[str] = []  # admitted downloads the next scan will bring into the Library
+        self._poster_scanning: list[str] = []  # ... and those the running scan is bringing in
         self._scan: ScanWorker | None = None
         self._subtitle_fetch: SubtitleWorker | None = None
         self._details_fetch: DetailsWorker | None = None
         self._update_check: UpdateWorker | None = None
+        self._ytdlp_update: YtdlpUpdateWorker | None = None
+        self._pending_offer: UpdateResult | None = None
         self._update_manual = False
         self._closing = False
         self._scan_was_manual = False
@@ -381,39 +316,32 @@ class MainWindow(QMainWindow):
         self._play_origin: QWidget | None = None  # the destination playback was started from
 
         self.setWindowTitle(APP_NAME)
-        self.setMinimumSize(960, 640)  # the sidebar (with its open Activity log) needs about this much
-
-        self.sidebar = Sidebar()
-        self.top_bar = self.sidebar  # the search box, status line and Rescan button live here
+        self.setMinimumSize(960, 640)
+        self.mode_switch = ModeSwitch()
+        self.top_bar = Header(self.mode_switch)
         self.home = HomePage(self)
-        self.shows_page = GridPage(
-            self, "TV Shows", lambda: [show_card(s, poster=True, details=True) for s in library.shows()],
-            "No TV shows in your library yet.", poster=True,
-        )
-        self.movies_page = GridPage(
-            self, "Movies", lambda: [movie_card(m, poster=True, details=True) for m in library.movies()],
-            "No movies in your library yet.", poster=True,
-        )
         self.search_page = SearchPage(self)
         self.show_page = ShowPage(self)
         self.movie_page = MovieDetailPage(self)
         self.pages = QStackedWidget()
-        for page in (self.home, self.shows_page, self.movies_page, self.search_page, self.show_page, self.movie_page):
+        for page in (self.home, self.search_page, self.show_page, self.movie_page):
             self.pages.addWidget(page)
-        self._tabs = {"home": self.home, "movies": self.movies_page, "shows": self.shows_page}
 
         self.browser = QWidget()
         self.browser.setObjectName("browser")
         row = QHBoxLayout(self.browser)
         row.setContentsMargins(0, 0, 0, 0)
         row.setSpacing(0)
-        row.addWidget(self.sidebar)
         row.addWidget(self.pages, 1)
 
-        self.player = PlayerPage(library)
+        self.player = PlayerPage(library, images=self.images, timeline=self.somnium.timeline_for,
+                                 generated_subtitle=self.somnium.generated_subtitle, chapters=self.somnium.chapters,
+                                 audio_gain=self.somnium.audio_gain, skip_ranges=self.somnium.skip_ranges)
         self.player.closed.connect(self._player_closed)
+        self.player.saveMomentRequested.connect(self.save_favourite_moment)
+        self.player.viewingFinished.connect(self.somnium.record_viewing)
         self.intros.introFound.connect(self.player.refresh_intro)
-        self.intros.logLine.connect(self.sidebar.activity.log)
+        self.intros.logLine.connect(self.top_bar.activity.log)
         self.root = QStackedWidget()
         self.root.addWidget(self.browser)
         self.root.addWidget(self.player)
@@ -424,57 +352,42 @@ class MainWindow(QMainWindow):
             self.download_page.set_download_dir(saved_dir)
         self.download_page.changeFolderRequested.connect(self.change_download_dir)
         self.download_page.mediaAdmitted.connect(self._media_admitted)
+        self.download_page.releaseStarted.connect(self._download_started)
+        self.posters.logLine.connect(self.top_bar.activity.log)
+        self.posters.postersAttached.connect(lambda _count: self.reload())
         self.root.addWidget(self.download_page)
         self.somnium_page = SomniumPage(self)
         self.root.addWidget(self.somnium_page)
         self.destinations = {"somnium": self.somnium_page, "veil": self.download_page, "chrysa": self.browser}
-        self.mode_switch = ModeSwitch()
-        self.mode_bar = QWidget()
-        self.mode_bar.setObjectName("modeBar")
-        self.mode_bar.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
-        bar = QHBoxLayout(self.mode_bar)
-        bar.setContentsMargins(0, 10, 0, 10)
-        bar.addStretch(1)
-        bar.addWidget(self.mode_switch)
-        bar.addStretch(1)
         central = QWidget()
         column = QVBoxLayout(central)
         column.setContentsMargins(0, 0, 0, 0)
         column.setSpacing(0)
-        column.addWidget(self.mode_bar)
+        column.addWidget(self.top_bar)
         column.addWidget(self.root, 1)
-        self.root.currentChanged.connect(lambda _i: self.mode_bar.setVisible(self.root.currentWidget() is not self.player))
         self.setCentralWidget(central)
         self._crossfade = Crossfade(central)
 
-        self.top_bar.navigate.connect(self.show_tab)
         self.mode_switch.destinationChanged.connect(self.show_destination)
-        self.somnium.logLine.connect(self.sidebar.activity.log)
+        self.somnium.logLine.connect(self.top_bar.activity.log)
+        self.top_bar.searchRequested.connect(self._focus_search)
         self.top_bar.searchChanged.connect(self._search)
-        self.top_bar.rescanRequested.connect(lambda: self.rescan(manual=True))
-        self.top_bar.addFolderRequested.connect(self.add_folder)
-        self.top_bar.subtitlesRequested.connect(self.fetch_subtitles)
-        self.top_bar.detailsRequested.connect(self.fetch_details)
-        self.top_bar.analyticsRequested.connect(self.show_analytics)
-        self.top_bar.analyticsToggled.connect(lambda on: self.library.set_flag("analytics_enabled", on))
-        self.top_bar.analytics_toggle.setChecked(self.library.flag("analytics_enabled", True))
         self.top_bar.menuRequested.connect(self._show_more_menu)
-        self.top_bar.themeRequested.connect(self.change_theme)
-        theme.manager.subscribe(self._on_theme_changed)
+        self.top_bar.libraryToolsRequested.connect(self._show_library_tools_menu)
         self.thumbs.backdropReady.connect(self.show_page.on_backdrop)
         self.thumbs.thumbnailReady.connect(self.movie_page.on_thumbnail)
 
         self._status_timer = QTimer(self)
         self._status_timer.setSingleShot(True)
-        self._status_timer.timeout.connect(lambda: self.top_bar.status.setText(""))
+        self._status_timer.timeout.connect(lambda: self.top_bar.set_status(""))
         self._install_shortcuts()
         self._restore_geometry()
-        # Once a day, a few seconds after start-up so the window is already usable.
+        # Every launch, a few seconds after start-up so the window is already usable: Chrysa (asks before
+        # installing) and Veil's yt-dlp (updated silently, then announced).
         self._update_timer = QTimer(self)
         self._update_timer.setSingleShot(True)
-        self._update_timer.timeout.connect(self.check_for_updates)
-        if (not os.environ.get(DISABLE_ENV) and self.library.flag(AUTO_SETTING, True)
-                and due(self.library.setting(LAST_CHECK_SETTING))):
+        self._update_timer.timeout.connect(self._launch_checks)
+        if not os.environ.get(DISABLE_ENV) and self.library.flag(AUTO_SETTING, True):
             self._update_timer.start(5000)
 
         self.reload()
@@ -485,24 +398,30 @@ class MainWindow(QMainWindow):
     # ---------------------------------------------------------- navigation
 
     def _install_shortcuts(self) -> None:
-        def bind(sequence, handler) -> None:
-            shortcut = QShortcut(QKeySequence(sequence), self.browser)
-            shortcut.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)  # not while the player has focus
+        self._library_shortcuts: list[QShortcut] = []
+        for sequence, handler in (
+            ("F5", lambda: self.rescan(manual=True)),
+            ("Ctrl+R", lambda: self.rescan(manual=True)),
+            ("Escape", self._escape),
+            ("Alt+Left", self.go_back),
+            ("F11", lambda: self.showNormal() if self.isFullScreen() else self.showFullScreen()),
+            ("Ctrl+Q", self.close),
+            ("Ctrl+D", lambda: self.set_library_mode(False)),
+        ):
+            shortcut = QShortcut(QKeySequence(sequence), self)
             shortcut.activated.connect(handler)
+            self._library_shortcuts.append(shortcut)
+        self._veil_shortcut = QShortcut(QKeySequence("Ctrl+D"), self)
+        self._veil_shortcut.activated.connect(lambda: self.set_library_mode(True))
+        self._header_search_shortcut = QShortcut(QKeySequence("Ctrl+F"), self)
+        self._header_search_shortcut.activated.connect(self._focus_search)
 
-        bind("Ctrl+F", self._focus_search)
-        bind("/", self._focus_search)
-        bind("F5", lambda: self.rescan(manual=True))
-        bind("Ctrl+R", lambda: self.rescan(manual=True))
-        bind("Escape", self._escape)
-        bind("Alt+Left", self.go_back)
-        bind("F11", lambda: self.showNormal() if self.isFullScreen() else self.showFullScreen())
-        bind("Ctrl+T", self.change_theme)
-        bind("Ctrl+Q", self.close)
-        bind("Ctrl+D", lambda: self.set_library_mode(False))
-        shortcut = QShortcut(QKeySequence("Ctrl+D"), self.download_page)
-        shortcut.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
-        shortcut.activated.connect(lambda: self.set_library_mode(True))
+        slash = QShortcut(QKeySequence("/"), self.browser)
+        slash.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
+        slash.activated.connect(self._focus_search)
+        self.top_bar.search.installEventFilter(self)
+        self.root.currentChanged.connect(self._sync_header)
+        self._sync_header(self.root.currentIndex())
         for number, key in enumerate(ModeSwitch.keys(), start=1):
             shortcut = QShortcut(QKeySequence(f"Ctrl+{number}"), self)
             shortcut.activated.connect(lambda key=key: self.root.currentWidget() is not self.player
@@ -522,7 +441,7 @@ class MainWindow(QMainWindow):
         target = self.destinations[key]
         current = self.root.currentWidget()
         if current is not target:
-            if current is not self.player and current.isVisible():
+            if current is not self.player and current.isVisible() and not theme.reduced_motion():
                 self._crossfade.start(current.grab(), self.root.geometry())
             self.root.setCurrentWidget(target)
         if key == "veil":
@@ -544,10 +463,17 @@ class MainWindow(QMainWindow):
         """A Browse download passed validation and now sits in the download folder: show it in the Library."""
         roots = [Path(folder.path) for folder in self.library.folders()]
         if any(Path(p).resolve().is_relative_to(root.resolve()) for p in paths for root in roots):
+            self._poster_waiting.extend(paths)
             self.rescan()
         elif paths:
             self._set_status(f"Verified and saved to {Path(paths[0]).parent}; add that folder to the library to "
                              "see it here.", 10000)
+
+    def _download_started(self, release) -> None:
+        """A Veil download started or resumed: fetch its show's or movie's poster unless it is already here."""
+        wanted = posters.subject(release)
+        if wanted is not None and not self._closing:
+            self.posters.prefetch(*wanted)
 
     def change_download_dir(self) -> None:
         self._pick_download_dir(str(self.download_page.client.directory))
@@ -563,32 +489,36 @@ class MainWindow(QMainWindow):
         self.library.set_setting(DOWNLOAD_DIR_SETTING, str(directory))
         self.download_page.set_download_dir(directory)
 
-    # --------------------------------------------------------------- theme
-
-    def change_theme(self) -> None:
-        """Switch to the next theme; the style sheet, icons and painted widgets follow."""
-        theme.manager.cycle_theme()
-
-    def _on_theme_changed(self, palette) -> None:
-        self.top_bar.set_theme_name(palette["display_name"])
-        self.setUpdatesEnabled(False)  # one repaint for the whole switch
-        try:
-            for widget in self.findChildren(QWidget):
-                refresh = getattr(widget, "apply_theme", None)
-                if callable(refresh):
-                    refresh()
-        finally:
-            self.setUpdatesEnabled(True)
-        for widget in self.findChildren(QWidget):
-            widget.update()
+    def _sync_header(self, _index: int) -> None:
+        current = self.root.currentWidget()
+        for shortcut in self._library_shortcuts:
+            shortcut.setEnabled(current is self.browser)
+        self._veil_shortcut.setEnabled(current is self.download_page)
+        self._header_search_shortcut.setEnabled(current is not self.player)
+        self.top_bar.setVisible(current is not self.player)
+        self.top_bar.search_tray.setVisible(current is self.browser and bool(self.top_bar.search.text()))
+        self.top_bar.library_tools_button.setVisible(current is self.browser)
+        self.top_bar.activity_drawer.close()
 
     def _focus_search(self) -> None:
-        self.top_bar.search.setFocus()
-        self.top_bar.search.selectAll()
+        destination = self.destination()
+        if destination == "veil":
+            self.download_page.mode.setChecked(False)
+            self.download_page.focus_search()
+        elif destination == "somnium":
+            self.somnium_page.focus_search()
+        else:
+            self.top_bar.open_search()
+
+    def eventFilter(self, obj, event) -> bool:
+        if obj is self.top_bar.search and event.type() == QEvent.Type.KeyPress and event.key() == Qt.Key.Key_Escape:
+            self.top_bar.close_search()
+            return True
+        return super().eventFilter(obj, event)
 
     def _escape(self) -> None:
-        if self.top_bar.search.text():
-            self.top_bar.search.clear()
+        if self.top_bar.search_tray.isVisible():
+            self.top_bar.close_search()
         elif self.pages.currentWidget() in self._detail_pages:
             self.go_back()
         elif self.isFullScreen():
@@ -596,16 +526,13 @@ class MainWindow(QMainWindow):
 
     def show_tab(self, key: str) -> None:
         self._before_search = None
-        self.pages.setCurrentWidget(self._tabs[key])
-        self.top_bar.set_active(key)
-        # Leaving a search: empty the box (its change signal is a no-op off the search page).
+        self.pages.setCurrentWidget(self.home)
+        if key == "home":
+            self.home.verticalScrollBar().setValue(0)
+        else:
+            self.home.scroll_to_collection(key)
         self.top_bar.search.clear()
-
-    def _current_tab(self) -> str | None:
-        for key, page in self._tabs.items():
-            if self.pages.currentWidget() is page:
-                return key
-        return None
+        self.top_bar.search_tray.hide()
 
     @property
     def _detail_pages(self) -> tuple[QWidget, QWidget]:
@@ -630,8 +557,7 @@ class MainWindow(QMainWindow):
         if current not in self._detail_pages:
             self._return_to = current
         if opened:
-            self.pages.setCurrentWidget(page)
-            self.top_bar.set_active(None)
+            self._transition_detail(page)
 
     def go_back(self) -> None:
         """Leave a detail page for wherever the viewer came from."""
@@ -644,8 +570,14 @@ class MainWindow(QMainWindow):
             target = self.home
         if target is self.search_page:
             self.search_page.reload()  # progress may have changed while away
+        self._transition_detail(target)
+
+    def _transition_detail(self, target: QWidget) -> None:
+        current = self.pages.currentWidget()
+        if current is not target and current.isVisible() and not theme.reduced_motion():
+            parent = self._crossfade.parentWidget()
+            self._crossfade.start(current.grab(), QRect(self.pages.mapTo(parent, QPoint()), self.pages.size()))
         self.pages.setCurrentWidget(target)
-        self.top_bar.set_active(self._current_tab())
 
     def _search(self, text: str) -> None:
         text = text.strip()
@@ -655,10 +587,8 @@ class MainWindow(QMainWindow):
                 self._before_search = current
             self.search_page.search(text)
             self.pages.setCurrentWidget(self.search_page)
-            self.top_bar.set_active(None)
         elif current is self.search_page:
             self.pages.setCurrentWidget(self._before_search or self.home)
-            self.top_bar.set_active(self._current_tab())
 
     # --------------------------------------------------------------- cards
 
@@ -754,6 +684,34 @@ class MainWindow(QMainWindow):
         self.show_destination("chrysa")
         self.open_details(media)
 
+    def explore_scenes(self, media_id: int) -> None:
+        if self.somnium.enabled:
+            self.show_destination("somnium")
+            self.somnium_page.open_scenes(media_id, from_library=True)
+
+    def show_cinematic_dna(self, media_id: int) -> None:
+        media = self.library.media(media_id)
+        if media is not None and self.somnium.enabled:
+            CinemaDetails(self, media).exec()
+
+    def preview_title(self, media_id: int) -> None:
+        media = self.library.media(media_id)
+        if media is not None and self.somnium.previews_enabled:
+            args = self.somnium.preview_args(media)
+            if args is None or not args[2]:
+                QMessageBox.information(self, "Local Preview", "Somnium has not indexed suitable moments yet.")
+            else:
+                CinemaPreview(self, media, args).exec()
+
+    def save_favourite_moment(self, media_id: int, when: float) -> None:
+        media = self.library.media(media_id)
+        if self.somnium.store is not None and media is not None:
+            SaveMoment(self, media, when).exec()
+
+    def show_favourite_moments(self) -> None:
+        if self.somnium.store is not None:
+            FavouriteMoments(self).exec()
+
     def show_somnium_settings(self) -> None:
         SomniumSettingsDialog(self.somnium, self).exec()
 
@@ -769,23 +727,14 @@ class MainWindow(QMainWindow):
     def reload(self, after_playback: bool = False) -> None:
         """Re-read the library into every page."""
         self.home.reload()
-        self.shows_page.reload()
-        self.movies_page.reload()
-        counts = self.library.counts()
-        shows, movies = counts.get("show", 0), counts.get("movie", 0)
-        self.sidebar.set_counts({
-            "home": shows + movies + counts.get("other", 0), "movies": movies, "shows": shows,
-        })
         if self.pages.currentWidget() is self.search_page:
             self.search_page.reload()
         if self.show_page.show_id is not None and not self.show_page.reload(follow_next=after_playback):
             if self.pages.currentWidget() is self.show_page:  # the show was removed from disk
                 self.pages.setCurrentWidget(self.home)
-                self.top_bar.set_active("home")
         if self.movie_page.media_id is not None and not self.movie_page.reload():
             if self.pages.currentWidget() is self.movie_page:  # the movie was removed from disk
                 self.pages.setCurrentWidget(self.home)
-                self.top_bar.set_active("home")
 
     def rescan(self, manual: bool = False) -> None:
         if self._closing:
@@ -794,14 +743,13 @@ class MainWindow(QMainWindow):
             self._rescan_queued = self._rescan_queued or manual
             return
         self._scan = ScanWorker(self.library, retry_failed=manual, parent=self)
+        self._poster_scanning, self._poster_waiting = self._poster_waiting, []
         self._scan_was_manual = manual
         self._scan.progress.connect(self._set_status)
         self._scan.finishedScan.connect(self._scan_finished)
         self._scan.failed.connect(lambda message: self._scan_finished(None, message))
         self._scan.finished.connect(self._scan_thread_done)
-        self.top_bar.rescan.setEnabled(False)
-        self.top_bar.rescan.setText("Scanning…")
-        self.sidebar.activity.log("INFO", "Scanning library...")
+        self.top_bar.activity.log("INFO", "Scanning library...")
         self._scan.start()
         self.home.refresh_empty_state()
 
@@ -811,22 +759,25 @@ class MainWindow(QMainWindow):
 
     def _set_status(self, text: str, linger_ms: int = 0) -> None:
         self._status_timer.stop()
-        self.top_bar.status.setText(text)
+        self.top_bar.set_status(text)
         if linger_ms:
             self._status_timer.start(linger_ms)
 
     def _scan_finished(self, summary: ScanSummary | None, error: str = "") -> None:
         if summary is None:
             self._set_status(f"Scan failed: {error}", 12000)
-            self.sidebar.activity.log("WARN", f"Scan failed: {error}")
+            self.top_bar.activity.log("WARN", f"Scan failed: {error}")
             return
         if summary.cancelled:
             return
-        self.sidebar.activity.log(
+        self.top_bar.activity.log(
             "DONE", f"Scan complete: {summary.added} new, {summary.removed} removed, {summary.moved} moved."
         )
         if summary.changed:
             self.reload()
+        if self._poster_scanning:
+            self.posters.attach(self._poster_scanning)
+            self._poster_scanning = []
         queued = self.thumbs.queue_missing()
         self.intros.queue_missing()
         self.somnium.sync()  # new arrivals (a scan, a Veil download) join Somnium's queue
@@ -849,8 +800,6 @@ class MainWindow(QMainWindow):
         worker, self._scan = self._scan, None
         if worker is not None:
             worker.deleteLater()
-        self.top_bar.rescan.setEnabled(True)
-        self.top_bar.rescan.setText("Rescan Library")
         self.home.refresh_empty_state()
         if self._rescan_queued:
             self._rescan_queued = False
@@ -861,29 +810,23 @@ class MainWindow(QMainWindow):
         if self._closing or self._subtitle_fetch is not None:
             return
         worker = self._subtitle_fetch = SubtitleWorker(self.library, parent=self)
-        worker.logLine.connect(self.sidebar.activity.log)
+        worker.logLine.connect(self.top_bar.activity.log)
         worker.finished.connect(self._subtitle_fetch_done)
-        self.top_bar.fetch_subtitles.setEnabled(False)
-        self.top_bar.fetch_subtitles.setText("Fetching…")
         worker.start()
 
     def _subtitle_fetch_done(self) -> None:
         worker, self._subtitle_fetch = self._subtitle_fetch, None
         if worker is not None:
             worker.deleteLater()
-        self.top_bar.fetch_subtitles.setEnabled(True)
-        self.top_bar.fetch_subtitles.setText("Fetch Subtitles")
 
     def fetch_details(self) -> None:
         """Download plots and artwork for titles that lack them (background thread; needs internet)."""
         if self._closing or self._details_fetch is not None:
             return
         worker = self._details_fetch = DetailsWorker(self.library, parent=self)
-        worker.logLine.connect(self.sidebar.activity.log)
+        worker.logLine.connect(self.top_bar.activity.log)
         worker.finishedFetch.connect(self._details_fetched)
         worker.finished.connect(self._details_fetch_done)
-        self.top_bar.fetch_details.setEnabled(False)
-        self.top_bar.fetch_details.setText("Fetching…")
         self._set_status("Fetching details…")
         worker.start()
 
@@ -908,8 +851,6 @@ class MainWindow(QMainWindow):
         worker, self._details_fetch = self._details_fetch, None
         if worker is not None:
             worker.deleteLater()
-        self.top_bar.fetch_details.setEnabled(True)
-        self.top_bar.fetch_details.setText("Fetch Details")
 
     def ask_log_location_if_needed(self) -> None:
         """First launch after installing: ask where the watch log should live."""
@@ -917,7 +858,7 @@ class MainWindow(QMainWindow):
         if current is not None:
             if not os.path.isdir(current):  # e.g. the SD card is not in this machine
                 message = f"Watch log folder not available: {current}. Progress is kept here until it returns."
-                self.sidebar.activity.log("WARN", message)
+                self.top_bar.activity.log("WARN", message)
                 self._set_status(message, 12000)
             return
         default = str(self.library.paths.data_dir)
@@ -964,7 +905,7 @@ class MainWindow(QMainWindow):
         if not ok:
             QMessageBox.warning(self, "Watch log", message)
             return
-        self.sidebar.activity.log("info", f"Watch log: {message}")
+        self.top_bar.activity.log("info", f"Watch log: {message}")
         self._set_status("Watch log location updated", 6000)
         self.reload()  # progress from the log may have changed what is in Continue Watching
 
@@ -989,15 +930,44 @@ class MainWindow(QMainWindow):
             self.reload()
             self.rescan(manual=True)
 
-    def _show_more_menu(self, position: QPoint) -> None:
+    def _library_menu(self, parent: QWidget) -> QMenu:
+        menu = QMenu("Library management", parent)
+        menu.setToolTipsVisible(True)
+        menu.addAction("Add Folders…").triggered.connect(self.add_folder)
+        menu.addAction("Manage Folders…").triggered.connect(self.manage_folders)
+        rescan = menu.addAction("Rescan Library" if self._scan is None else "Scanning…")
+        rescan.setEnabled(self._scan is None)
+        rescan.triggered.connect(lambda: self.rescan(manual=True))
+        menu.addSeparator()
+        for label, worker, callback in (
+            ("Fetch Subtitles", self._subtitle_fetch, self.fetch_subtitles),
+            ("Fetch Details", self._details_fetch, self.fetch_details),
+        ):
+            action = menu.addAction(label if worker is None else f"{label} in progress…")
+            action.setToolTip("Uses internet access")
+            action.setEnabled(worker is None)
+            action.triggered.connect(callback)
+        return menu
+
+    def _add_analytics_menu(self, menu: QMenu) -> None:
+        analytics = menu.addMenu("Watch Analytics")
+        analytics.addAction("View Watch Analytics…").triggered.connect(self.show_analytics)
+        enabled = analytics.addAction("Enable Watch Analytics")
+        enabled.setCheckable(True)
+        enabled.setChecked(self.library.flag("analytics_enabled", True))
+        enabled.toggled.connect(lambda on: self.library.set_flag("analytics_enabled", on))
+
+    def _settings_menu(self) -> QMenu:
         menu = QMenu(self)
-        menu.addAction("Library Folders…").triggered.connect(self.manage_folders)
-        menu.addAction("Rescan Library").triggered.connect(lambda: self.rescan(manual=True))
+        menu.addMenu(self._library_menu(menu))
+        self._add_analytics_menu(menu)
+        menu.addSeparator()
         menu.addAction("Watch Log Location…").triggered.connect(self.change_log_location)
         menu.addAction("Check for Updates Now").triggered.connect(lambda: self.check_for_updates(manual=True))
-        auto = QAction("Update Automatically", menu, checkable=True)
+        auto = QAction("Check for Updates at Launch", menu, checkable=True)
         auto.setChecked(self.library.flag(AUTO_SETTING, True))
-        auto.setToolTip("Check GitHub once a day and install new versions")
+        auto.setToolTip("Look for a new Chrysa each time it opens (you are asked before it installs), "
+                        "and keep Veil's download engine current")
         auto.toggled.connect(lambda on: self.library.set_flag(AUTO_SETTING, on))
         menu.addAction(auto)
         menu.addSeparator()
@@ -1008,22 +978,37 @@ class MainWindow(QMainWindow):
         menu.addAction(hardware)
         menu.setToolTipsVisible(True)
         menu.addSeparator()
+        if self.somnium.store is not None:
+            menu.addAction("Favourite Moments…").triggered.connect(self.show_favourite_moments)
+        if self.somnium.curator_enabled:
+            menu.addAction("Personal Cinema Curator…").triggered.connect(lambda: PersonalCurator(self).exec())
         menu.addAction("Somnium Settings…").triggered.connect(self.show_somnium_settings)
         menu.addSeparator()
         menu.addAction(f"About {APP_NAME}").triggered.connect(self._about)
-        menu.exec(position)
+        return menu
+
+    def _show_library_tools_menu(self, position: QPoint) -> None:
+        menu = self._library_menu(self)
+        menu.addSeparator()
+        self._add_analytics_menu(menu)
+        self._display_header_menu(menu, position)
+
+    def _show_more_menu(self, position: QPoint) -> None:
+        self._display_header_menu(self._settings_menu(), position)
+
+    @staticmethod
+    def _display_header_menu(menu: QMenu, position: QPoint) -> None:
+        menu.exec(position - QPoint(menu.sizeHint().width(), 0))
+        menu.deleteLater()
 
     # ------------------------------------------------------------- updates
 
     def check_for_updates(self, manual: bool = False) -> None:
-        """Look for a newer Chrysa (GitHub, background thread); install it when automatic updates are on."""
+        """Look for a newer Chrysa on GitHub (background thread). Nothing is installed without asking."""
         if self._closing or self._update_check is not None:
             return
-        automatic = self.library.flag(AUTO_SETTING, True)
-        if not manual and not automatic:
-            return
         self._update_manual = manual
-        worker = self._update_check = UpdateWorker(apply=automatic, parent=self)
+        worker = self._update_check = UpdateWorker(apply=False, parent=self)
         worker.finishedCheck.connect(self._update_checked)
         worker.finished.connect(self._update_check_done)
         if manual:
@@ -1033,22 +1018,105 @@ class MainWindow(QMainWindow):
     def _update_checked(self, result: UpdateResult) -> None:
         if result.reached_github:
             self.library.set_setting(LAST_CHECK_SETTING, time.time())
-        if result.status in (UPDATED, AVAILABLE, BLOCKED):
-            level = "DONE" if result.status == UPDATED else "WARN"
-            self.sidebar.activity.log(level, result.message)
+        if result.status == AVAILABLE:
+            self.top_bar.activity.log("INFO", result.message)
+            self._pending_offer = result  # asked once this check's thread is done, so Update can start another
+            return
+        if result.status in (UPDATED, BLOCKED):
+            self.top_bar.activity.log("DONE" if result.status == UPDATED else "WARN", result.message)
             self._set_status(result.message, 20000)
-        elif not self._update_manual:
-            return  # the daily check is silent unless there is something to report
-        if self._update_manual:
-            if result.status == CURRENT:
-                self._set_status("Chrysa is up to date", 6000)
-            box = QMessageBox.information if result.status in (CURRENT, UPDATED) else QMessageBox.warning
-            box(self, "Chrysa updates", f"{result.message}\n\nYou are running version {result.old_version}.")
+        if not self._update_manual:
+            return  # the launch check is silent unless there is something to install
+        if result.status == CURRENT:
+            self._set_status("Chrysa is up to date", 6000)
+        box = QMessageBox.information if result.status in (CURRENT, UPDATED) else QMessageBox.warning
+        box(self, "Chrysa updates", f"{result.message}\n\nYou are running version {result.old_version}.")
+
+    def _offer_update(self, result: UpdateResult) -> None:
+        """Ask whether to install the update found at launch (or by Check for Updates Now)."""
+        label = f"Chrysa {result.new_version}" if result.new_version else "A new version of Chrysa"
+        box = QMessageBox(self)
+        box.setIcon(QMessageBox.Icon.Information)
+        box.setWindowTitle("Update Chrysa")
+        box.setText(f"<b>{label} is available.</b>")
+        if result.installable:
+            box.setInformativeText(f"You are running {result.old_version}. Chrysa will install the update and "
+                                   "restart. Your library, progress and settings are kept.")
+            accept = box.addButton("Update and Restart", QMessageBox.ButtonRole.AcceptRole)
+        else:
+            box.setInformativeText(result.message)
+            accept = box.addButton("Open Download Page", QMessageBox.ButtonRole.AcceptRole)
+        box.addButton("Later", QMessageBox.ButtonRole.RejectRole)
+        box.setDefaultButton(accept)
+        box.exec()
+        if box.clickedButton() is not accept:
+            return
+        if not result.installable:
+            QDesktopServices.openUrl(QUrl(REPO_URL))
+            return
+        self._install_update()
+
+    def _install_update(self) -> None:
+        if self._closing or self._update_check is not None:
+            return
+        self._set_status("Installing the update…")
+        worker = self._update_check = UpdateWorker(apply=True, parent=self)
+        worker.finishedCheck.connect(self._update_installed)
+        worker.finished.connect(self._update_check_done)
+        worker.start()
+
+    def _update_installed(self, result: UpdateResult) -> None:
+        self.top_bar.activity.log("DONE" if result.status == UPDATED else "WARN", result.message)
+        if result.status != UPDATED:
+            self._set_status(result.message, 20000)
+            QMessageBox.warning(self, "Chrysa updates", result.message)
+            return
+        self.restart()
+
+    def restart(self) -> None:
+        """Start a fresh Chrysa (it waits for this one to let go of the single-instance lock) and quit."""
+        command = restart_command()
+        os.environ[RESTARTED_ENV] = "1"
+        started = QProcess.startDetached(command[0], command[1:], str(APP_ROOT))
+        os.environ.pop(RESTARTED_ENV, None)
+        if not (started[0] if isinstance(started, tuple) else started):
+            QMessageBox.information(self, "Chrysa updates", "The update is installed. Start Chrysa again to use it.")
+        self.close()
+        QApplication.quit()
 
     def _update_check_done(self) -> None:
         worker, self._update_check = self._update_check, None
         if worker is not None:
             worker.deleteLater()
+        offer, self._pending_offer = self._pending_offer, None
+        if offer is not None and not self._closing:
+            self._offer_update(offer)
+
+    def update_veil(self) -> None:
+        """Bring Veil's yt-dlp up to its newest release in the background, and say so when it changed."""
+        if self._closing or self._ytdlp_update is not None:
+            return
+        worker = self._ytdlp_update = YtdlpUpdateWorker(self)
+        worker.finishedUpdate.connect(self._veil_updated)
+        worker.finished.connect(self._veil_update_done)
+        worker.start()
+
+    def _veil_updated(self, result: UpdateResult) -> None:
+        if result.status == UPDATED:
+            self.top_bar.activity.log("DONE", result.message)
+            self._set_status("Veil is Updated", 9000)
+            notify.desktop("Veil is Updated", result.message, self)
+        elif result.status in (BLOCKED, FAILED):
+            self.top_bar.activity.log("WARN", result.message)
+
+    def _veil_update_done(self) -> None:
+        worker, self._ytdlp_update = self._ytdlp_update, None
+        if worker is not None:
+            worker.deleteLater()
+
+    def _launch_checks(self) -> None:
+        self.check_for_updates()
+        self.update_veil()
 
     def _about(self) -> None:
         counts = self.library.counts()
@@ -1080,19 +1148,20 @@ class MainWindow(QMainWindow):
 
     def closeEvent(self, event) -> None:
         self._closing = True  # no new background work from here on
-        theme.manager.unsubscribe(self._on_theme_changed)
         if self.player.is_active:
             self.player.close_player()  # saves the position and leaves fullscreen
         self.player.shutdown()
         self.download_page.shutdown()
+        self.posters.shutdown()
         self.library.set_setting("window_geometry", bytes(self.saveGeometry().toBase64()).decode())
         if self._scan is not None:
             self._scan.requestInterruption()
             self._scan.wait(5000)
         self._update_timer.stop()
-        if self._update_check is not None:
-            self._update_check.requestInterruption()
-            self._update_check.wait(5000)
+        for worker in (self._update_check, self._ytdlp_update):
+            if worker is not None:
+                worker.requestInterruption()
+                worker.wait(5000)
         if self._details_fetch is not None:
             self._details_fetch.requestInterruption()
             self._details_fetch.wait(5000)

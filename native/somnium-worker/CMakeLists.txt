@@ -21,6 +21,9 @@ add_library(somnium_core STATIC
   src/probe.cpp
   src/metrics.cpp
   src/frames.cpp
+  src/shots.cpp
+  src/timeline.cpp
+  src/audio.cpp
 )
 target_include_directories(somnium_core PUBLIC src)
 target_compile_options(somnium_core PRIVATE -Wall -Wextra -Wpedantic)

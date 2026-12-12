@@ -19,10 +19,13 @@
 #include <thread>
 #include <unistd.h>
 
+#include "audio.hpp"
 #include "frames.hpp"
 #include "json.hpp"
 #include "probe.hpp"
 #include "process.hpp"
+#include "shots.hpp"
+#include "timeline.hpp"
 
 using somnium::json::Value;
 
@@ -127,6 +130,11 @@ somnium::ProbeInfo probe_from_json(const Value& v) {
     info.video_codec = v.get("video_codec").string();
     info.transfer = v.get("transfer").string();
     info.hdr = v.get("hdr").boolean();
+    for (const auto& stream : v.get("audio").items()) {
+        somnium::StreamInfo audio;
+        audio.index = static_cast<int>(stream.get("index").integer());
+        info.audio.push_back(std::move(audio));
+    }
     return info;
 }
 
@@ -169,7 +177,7 @@ void run_job(const Value& job, const Tools& tools) {
             return;
         }
         send(Value::object({{"type", "stage_started"}, {"id", id}, {"stage", stage}}));
-        if (stage == "probe" || (stage == "frames" && !have_probe)) {
+        if (stage == "probe" || !have_probe) {
             auto probed = somnium::probe(path, tools.ffprobe);
             if (!probed) {
                 const bool missing = probed.error().find("No such file") != std::string::npos;
@@ -183,8 +191,9 @@ void run_job(const Value& job, const Tools& tools) {
                 continue;
             }
         }
-        if (stage == "frames") {
+        if (stage == "frames" || stage == "timeline" || stage == "audio") {
             somnium::FramesOptions frames;
+            frames.pause = &g_control.paused;
             frames.ffmpeg = tools.ffmpeg;
             frames.tonemap = tools.tonemap;
             frames.frame_count = static_cast<int>(options.get("frame_count").integer(frames.frame_count));
@@ -201,14 +210,44 @@ void run_job(const Value& job, const Tools& tools) {
             hooks.checkpoint = [&](const Value& cursor) {
                 send(Value::object({{"type", "checkpoint"}, {"id", id}, {"stage", stage}, {"cursor", cursor}}));
             };
-            auto result = somnium::run_frames(path, probe, job.get("output_dir").string(), frames,
-                                              job.get("resume").get("frames"), hooks);
+            const auto output_dir = job.get("output_dir").string();
+            const auto& cursor = job.get("resume").get(stage);
+            auto result = stage == "frames" ? somnium::run_frames(path, probe, output_dir, frames, cursor, hooks)
+                        : stage == "audio" ? somnium::run_audio(path, probe, frames, cursor, hooks)
+                                           : somnium::run_timeline(path, probe, output_dir, frames, cursor, hooks);
             if (!result) {
                 if (result.error().code == "cancelled") {
                     send(Value::object({{"type", "cancelled"}, {"id", id}}));
                 } else {
                     const bool retryable = result.error().code == "disk_full" || result.error().code == "io";
                     fail(id, stage, result.error().code, result.error().message, retryable);
+                }
+                return;
+            }
+            send(Value::object({{"type", "stage_done"}, {"id", id}, {"stage", stage}, {"result", std::move(*result)}}));
+            continue;
+        }
+        if (stage == "shots") {
+            somnium::ShotsOptions shots;
+            shots.pause = &g_control.paused;
+            shots.ffmpeg = tools.ffmpeg;
+            shots.threads = static_cast<int>(options.get("threads").integer(shots.threads));
+            shots.segment_seconds = options.get("segment_seconds").number(shots.segment_seconds);
+            somnium::ShotsHooks hooks;
+            hooks.gate = [] { return g_control.gate(); };
+            hooks.cancel = &g_control.cancel;
+            hooks.progress = [&](int done, int total) {
+                send(Value::object({{"type", "progress"}, {"id", id}, {"stage", stage}, {"done", done}, {"total", total}}));
+            };
+            hooks.checkpoint = [&](const Value& cursor) {
+                send(Value::object({{"type", "checkpoint"}, {"id", id}, {"stage", stage}, {"cursor", cursor}}));
+            };
+            auto result = somnium::run_shots(path, probe, shots, job.get("resume").get("shots"), hooks);
+            if (!result) {
+                if (result.error().code == "cancelled") {
+                    send(Value::object({{"type", "cancelled"}, {"id", id}}));
+                } else {
+                    fail(id, stage, result.error().code, result.error().message, result.error().code == "io");
                 }
                 return;
             }
@@ -249,6 +288,18 @@ int main(int argc, char** argv) {
             std::printf("%s\n", fp->c_str());
             return 0;
         }
+        if (arg == "--shots" && i + 1 < argc) {  // diagnostics: print one file's detected boundaries
+            const char* env = std::getenv("SOMNIUM_FFPROBE");
+            auto probed = somnium::probe(argv[i + 1], somnium::which(env ? env : "ffprobe"));
+            if (!probed) { std::fprintf(stderr, "%s\n", probed.error().c_str()); return 1; }
+            somnium::ShotsOptions options;
+            options.ffmpeg = somnium::which("ffmpeg");
+            auto result = somnium::run_shots(argv[i + 1], *probed, options, Value{}, {});
+            if (!result) { std::fprintf(stderr, "%s\n", result.error().message.c_str()); return 1; }
+            for (const auto& s : result->get("shots").items())
+                std::printf("%.3f %.3f %s\n", s.get("s").number(), s.get("e").number(), s.get("k").string().c_str());
+            return 0;
+        }
         if (arg == "--nice" && i + 1 < argc) nice = std::atoi(argv[++i]);
         else if (arg == "--no-io-idle") io_idle = false;
     }
@@ -267,11 +318,14 @@ int main(int argc, char** argv) {
     auto stages = Value::array();
     stages.push("probe");
     stages.push("frames");
+    stages.push("shots");
     send(Value::object({
         {"type", "ready"}, {"worker", "somnium-worker"}, {"version", SOMNIUM_WORKER_VERSION}, {"protocol", kProtocol},
         {"stages", stages}, {"ffmpeg", tools.ffmpeg}, {"ffprobe", tools.ffprobe}, {"tonemap", tools.tonemap},
         {"pid", static_cast<int>(getpid())}, {"nice", nice},
-        {"versions", Value::object({{"probe", somnium::kFingerprintVersion}, {"frames", somnium::kFramesVersion}})},
+        {"versions", Value::object({{"probe", somnium::kFingerprintVersion}, {"frames", somnium::kFramesVersion},
+                                  {"shots", somnium::kShotsVersion}, {"timeline", somnium::kTimelineVersion},
+                                  {"audio", somnium::kAudioVersion}})},
     }));
     if (tools.ffmpeg.empty() || tools.ffprobe.empty())
         log("warn", "ffmpeg or ffprobe was not found on PATH; analysis jobs will fail");

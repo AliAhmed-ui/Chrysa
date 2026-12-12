@@ -16,10 +16,11 @@ GIT_ENV = {
 }
 
 
-def git(cwd: Path, *args: str) -> str:
+def git(cwd: Path, *args: str, date: str | None = None) -> str:
+    dated = {"GIT_AUTHOR_DATE": date, "GIT_COMMITTER_DATE": date} if date else {}
     done = subprocess.run(
-        ["git", "-c", "commit.gpgsign=false", "-c", "init.defaultBranch=main", *args],
-        cwd=cwd, env={**os.environ, **GIT_ENV}, capture_output=True, text=True, check=True,
+        ["git", "-c", "commit.gpgsign=false", "-c", "init.defaultBranch=main", "-c", "tag.gpgsign=false", *args],
+        cwd=cwd, env={**os.environ, **GIT_ENV, **dated}, capture_output=True, text=True, check=True,
     )
     return done.stdout
 
@@ -92,8 +93,26 @@ class Checkout(TempDirCase):
     def test_with_auto_update_off_it_only_reports(self):
         self.publish("1.1.0", "second")
         result = self.check(apply=False)
-        self.assertEqual((result.status, result.new_version), (AVAILABLE, "1.1.0"))
+        self.assertEqual((result.status, result.new_version, result.installable), (AVAILABLE, "1.1.0", True))
         self.assertEqual((self.app / "notes.txt").read_text(), "first")
+
+    def test_the_launch_check_does_not_offer_what_it_could_not_install(self):
+        self.publish("1.1.0", "second")
+        (self.app / "notes.txt").write_text("my edit")
+        self.assertEqual(self.check(apply=False).status, BLOCKED)
+
+    def test_changed_requirements_are_installed_with_the_update(self):
+        from unittest import mock
+
+        (self.author / "requirements.txt").write_text("numpy\n")
+        self.publish("1.1.0", "second")
+        with mock.patch.object(updater, "_install_requirements") as install:
+            self.assertEqual(self.check().status, UPDATED)
+        install.assert_called_once_with(self.app)
+        self.publish("1.2.0", "third")
+        with mock.patch.object(updater, "_install_requirements") as install:
+            self.check(current_version="1.1.0")
+        install.assert_not_called()
 
     def test_edited_files_are_never_overwritten(self):
         self.publish("1.1.0", "second")
@@ -120,6 +139,59 @@ class Checkout(TempDirCase):
             updater.run_git(self.app, "fetch", should_stop=lambda: True, timeout=30)
 
 
+class Ytdlp(TempDirCase):
+    """Veil's yt-dlp checkout follows yt-dlp's releases."""
+
+    def setUp(self):
+        super().setUp()
+        self.origin = self.tmp / "yt-dlp-origin"
+        self.origin.mkdir()
+        git(self.origin, "init")
+        git(self.origin, "checkout", "-b", "master")
+        self.release("2026.10.26", "2026-10-26T12:00:00")
+        self.local = self.tmp / "yt-dlp"
+        git(self.tmp, "clone", "--quiet", str(self.origin), str(self.local))
+
+    def release(self, version, date, tag=True):
+        package = self.origin / "yt_dlp"
+        package.mkdir(exist_ok=True)
+        (package / "__init__.py").write_text("")
+        (package / "version.py").write_text(f"__version__ = '{version}'\n")
+        git(self.origin, "add", ".")
+        git(self.origin, "commit", "-m", version, date=date)
+        if tag:
+            git(self.origin, "tag", version)
+
+    def test_a_new_release_is_installed(self):
+        self.release("2026.12.06", "2026-12-06T12:00:00")
+        result = updater.update_ytdlp(self.local)
+        self.assertEqual((result.status, result.old_version, result.new_version), (UPDATED, "2026.10.26", "2026.12.06"))
+        self.assertEqual(updater.ytdlp_version(self.local), "2026.12.06")
+        self.assertEqual(updater.update_ytdlp(self.local).status, CURRENT)
+
+    def test_a_checkout_newer_than_the_last_release_is_left_alone(self):
+        self.release("2026.11.01", "2026-11-20T12:00:00", tag=False)  # master moved on after the release
+        git(self.local, "pull", "--quiet")
+        self.assertEqual(updater.update_ytdlp(self.local).status, CURRENT)
+
+    def test_local_edits_are_never_overwritten(self):
+        self.release("2026.12.06", "2026-12-06T12:00:00")
+        (self.local / "yt_dlp" / "version.py").write_text("__version__ = 'mine'\n")
+        self.assertEqual(updater.update_ytdlp(self.local).status, BLOCKED)
+        self.assertIn("mine", (self.local / "yt_dlp" / "version.py").read_text())
+
+    def test_a_shallow_clone_goes_straight_to_the_release(self):
+        shallow = self.tmp / "shallow"
+        git(self.tmp, "clone", "--quiet", "--depth", "1", f"file://{self.origin}", str(shallow))
+        self.release("2026.12.06", "2026-12-06T12:00:00")
+        self.assertEqual(updater.update_ytdlp(shallow).status, UPDATED)
+        self.assertEqual(updater.ytdlp_version(shallow), "2026.12.06")
+
+    def test_unreachable_remote_is_offline(self):
+        git(self.local, "remote", "set-url", "origin", str(self.tmp / "gone"))
+        self.assertEqual(updater.update_ytdlp(self.local).status, OFFLINE)
+
+
 class PlainCopy(TempDirCase):
     """A ZIP download has no .git: it can only be told that something newer exists."""
 
@@ -129,7 +201,7 @@ class PlainCopy(TempDirCase):
 
     def test_newer_release_is_announced_not_installed(self):
         result = self.check("1.2.0")
-        self.assertEqual((result.status, result.new_version), (AVAILABLE, "1.2.0"))
+        self.assertEqual((result.status, result.new_version, result.installable), (AVAILABLE, "1.2.0", False))
         self.assertIn("git clone", result.message)
 
     def test_same_version_is_current(self):

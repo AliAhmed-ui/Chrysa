@@ -4,13 +4,10 @@ from __future__ import annotations
 
 import math
 import os
-import zlib
-from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from PyQt6.QtCore import QEasingCurve, QPoint, QPointF, QRectF, QSize, Qt, QTimer, QVariantAnimation, pyqtSignal
 from PyQt6.QtGui import (
-    QBrush,
     QColor,
     QFont,
     QFontMetricsF,
@@ -18,7 +15,6 @@ from PyQt6.QtGui import (
     QPainter,
     QPainterPath,
     QPen,
-    QRadialGradient,
 )
 from PyQt6.QtWidgets import (
     QComboBox,
@@ -31,10 +27,14 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
+from .. import posters
 from ..models import Details, Media, NextUp, Show, format_duration, plural
+from ..somnium import curator
 from . import icons, theme
 from . import backdrop
 from .images import ImageLoader
+from .signature import Rule
+from .theme import EDITORIAL_GUTTER
 from .widgets import (
     CARD_INSET,
     CardGrid,
@@ -48,27 +48,8 @@ from .widgets import (
     movie_card,
     paint_pill,
     paint_placeholder,
-    paint_shadow,
     show_card,
-    vivid,
 )
-
-
-class AmbientPage(QWidget):
-    """Transparent page content: the scroll area's viewport paints the base colour and themed scene.
-
-    ``tint`` is accepted for the pages that still pass one; the canvas stays neutral.
-    """
-
-    def __init__(self, tint: str = "", parent: QWidget | None = None) -> None:
-        super().__init__(parent)
-        self._tint = QColor(tint) if tint else QColor(theme.SURFACE)
-
-    def tint(self) -> QColor:
-        return QColor(self._tint)
-
-    def set_tint(self, colour: QColor, animate: bool = True) -> None:
-        self._tint = QColor(colour)  # remembered only; it no longer colours the canvas
 
 
 @dataclass(slots=True)
@@ -76,14 +57,14 @@ class HeroItem:
     """One slide of the featured carousel."""
 
     payload: Media | Show
-    eyebrow: str
     title: str
     meta: str
     image: str | None
-    label: str  # text of the white pill button
+    label: str  # playback action
     next_up: NextUp | None = None  # what a show's button plays
-    thumb_media_id: int | None = None  # repaint when this media's frame grab arrives
-    tint: QColor | None = None  # average colour of the picture, sampled once it has loaded
+    thumb_media_id: int | None = None
+    synopsis: str = ""
+    ambient: str | None = None
 
 
 def recently_added(library, shows: list[Show], loose: list[Media], limit: int = 20) -> list[Media | Show]:
@@ -96,17 +77,9 @@ def recently_added(library, shows: list[Show], loose: list[Media], limit: int = 
 
 
 class HeroCarousel(QWidget):
-    """Apple TV-style featured stage: a tall rounded picture, kicker, title and floating glass buttons."""
+    """An editorial title block set into a landscape artwork stage."""
 
-    HEIGHT = 508
-    SHADOW = 46  # room under the card for its halo and drop shadow
-    TOP = 26
-    AURA = 14  # room around the Play pill for its hover glow
-    LEGACY_RADIUS = 22.0
-    INTERVAL_MS = 9000
-    TEXT_INSET = 48  # generous negative space left of the typography
-
-    tintChanged = pyqtSignal(QColor)  # the glow colour the page behind should take on
+    INTERVAL_MS = 12000
 
     def __init__(self, host, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -117,19 +90,28 @@ class HeroCarousel(QWidget):
         self._fade = 1.0
         self._dots: list[QRectF] = []
         self._button_top = 0
-        self.setFixedHeight(self.HEIGHT)
+        self._on_stage = True
+        self.setFixedHeight(350)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
 
-        self._play = PlayButton(parent=self, height=48, aura=self.AURA)
+        self._play = PlayButton(parent=self, height=42)
         self._play.clicked.connect(self._activate)
         self._info = QPushButton("Details", self)
-        self._info.setObjectName("ghost")
+        self._info.setObjectName("heroDetails")
         self._info.setCursor(Qt.CursorShape.PointingHandCursor)
-        self._info.setFixedHeight(48)
+        self._info.setFixedHeight(42)
         self._info.clicked.connect(self._more_info)
+        self._options = QToolButton(self)
+        self._options.setObjectName("heroOptions")
+        self._options.setFixedSize(42, 42)
+        self._options.setIcon(icons.icon("more", theme.ICON_IDLE))
+        self._options.setToolTip("Title actions")
+        self._options.setAccessibleName("Title actions")
+        self._options.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._options.clicked.connect(self._open_options)
 
         self._animation = QVariantAnimation(self)
-        self._animation.setDuration(theme.ms("slow"))
+        self._animation.setDuration(theme.ms("cinematic"))
         self._animation.setStartValue(0.0)
         self._animation.setEndValue(1.0)
         self._animation.valueChanged.connect(self._set_fade)
@@ -137,26 +119,26 @@ class HeroCarousel(QWidget):
         self._timer.setInterval(self.INTERVAL_MS)
         self._timer.timeout.connect(lambda: self.show_index((self._index + 1) % len(self._items)))
         host.thumbs.thumbnailReady.connect(self.on_thumbnail)
+        self.setFocusPolicy(Qt.FocusPolicy.TabFocus)
+        self.setAccessibleName("Featured titles")
 
     # ------------------------------------------------------------- content
-
-    @property
-    def RADIUS(self) -> float:
-        return float(theme.RADIUS_L) if theme.FLAT else self.LEGACY_RADIUS
 
     @property
     def items(self) -> list[HeroItem]:
         return self._items
 
     def set_items(self, items: list[HeroItem]) -> None:
+        selected = self._items[self._index].payload if self._items else None
+        self._animation.stop()
         self._items = items
-        self._index = min(self._index, max(0, len(items) - 1))
+        self._index = next((index for index, item in enumerate(items)
+                            if type(item.payload) is type(selected) and selected.id == item.payload.id), 0)
         self._previous, self._fade = -1, 1.0
         self.setVisible(bool(items))
         self._timer.setInterval(self.INTERVAL_MS)
-        self._timer.start() if len(items) > 1 else self._timer.stop()
+        self._restart_timer()
         self._sync_buttons()
-        self._publish_tint()
         self.update()
 
     def show_index(self, index: int) -> None:
@@ -164,15 +146,17 @@ class HeroCarousel(QWidget):
             return
         self._previous, self._index = self._index, index
         self._sync_buttons()
-        self._publish_tint()
-        self._timer.start()  # a manual choice restarts the countdown
+        self._restart_timer()
         self._animation.stop()
-        self._animation.start()
+        if theme.reduced_motion():
+            self._set_fade(1.0)
+        else:
+            self._animation.start()
 
     def on_thumbnail(self, media_id: int, path: str) -> None:
         for item in self._items:
             if path and item.thumb_media_id == media_id and not item.image:
-                item.image, item.tint = path, None
+                item.image = path
                 self.update()
 
     def _set_fade(self, value) -> None:
@@ -189,47 +173,49 @@ class HeroCarousel(QWidget):
         self._info.adjustSize()
         self._layout_buttons()
 
-    # ------------------------------------------------------------ ambience
+    def _restart_timer(self) -> None:
+        if self._on_stage and len(self._items) > 1 and self.isVisible() and not theme.reduced_motion():
+            self._timer.start()
+        else:
+            self._timer.stop()
 
-    def _sample_tint(self, item: HeroItem) -> QColor | None:
-        """Average colour of the item's picture, or None while it is still loading."""
-        tiny = self._host.images.get(item.image, QSize(48, 27), 1.0, self)
-        if tiny is None:
-            return None
-        return tiny.toImage().scaled(
-            1, 1, Qt.AspectRatioMode.IgnoreAspectRatio, Qt.TransformationMode.SmoothTransformation
-        ).pixelColor(0, 0)
+    def set_on_stage(self, shown: bool) -> None:
+        if shown != self._on_stage:
+            self._on_stage = shown
+            self._restart_timer()
 
-    def _publish_tint(self) -> None:
-        """Tell the page behind which glow colour suits the slide on show."""
-        if not self._items:
-            self.tintChanged.emit(QColor(theme.SURFACE))
-            return
-        self.tintChanged.emit(self._item_tint(self._items[self._index]))
+    def showEvent(self, event) -> None:
+        super().showEvent(event)
+        self._restart_timer()
 
-    def _item_tint(self, item: HeroItem) -> QColor:
-        """The picture's average colour, or while it loads a stand-in hue taken from the title."""
-        if item.tint is None:
-            item.tint = self._sample_tint(item)
-        if item.tint is not None:
-            return item.tint
-        return QColor.fromHsv(zlib.crc32(item.title.encode("utf-8", "replace")) % 360, 150, 120)
+    def hideEvent(self, event) -> None:
+        self._timer.stop()
+        self._animation.stop()
+        self._set_fade(1.0)
+        super().hideEvent(event)
 
     def _card(self) -> QRectF:
-        return QRectF(
-            theme.SIDE_MARGIN, self.TOP, self.width() - 2 * theme.SIDE_MARGIN, self.HEIGHT - self.SHADOW - self.TOP
-        )
+        return QRectF(0, 0, self.width(), self.height())
 
     def _layout_buttons(self) -> None:
         card = self._card()
-        self._button_top = round(card.bottom() - 48 - 48)  # the pills, without the aura margin
-        pill_left = round(card.left() + self.TEXT_INSET)
-        self._play.move(pill_left - self.AURA, self._button_top - self.AURA)
-        self._info.move(pill_left + self._play.width() - 2 * self.AURA + 12, self._button_top)
+        self._button_top = round(card.bottom() - 72 - self._play.height())
+        left = EDITORIAL_GUTTER
+        self._play.move(left, self._button_top)
+        self._info.move(left + self._play.width() + 10, self._button_top)
+        self._options.move(self._info.x() + self._info.width() + 6, self._button_top)
 
     def resizeEvent(self, event) -> None:
         super().resizeEvent(event)
+        self.setFixedHeight(max(350, min(516, round(self.width() * 0.275))))
         self._layout_buttons()
+
+    def keyPressEvent(self, event) -> None:
+        if self._items and event.key() in (Qt.Key.Key_Left, Qt.Key.Key_Right):
+            step = -1 if event.key() == Qt.Key.Key_Left else 1
+            self.show_index((self._index + step) % len(self._items))
+        else:
+            super().keyPressEvent(event)
 
     # ------------------------------------------------------------- actions
 
@@ -246,14 +232,13 @@ class HeroCarousel(QWidget):
             self._host.play(item.payload)
 
     def _more_info(self) -> None:
-        """A show opens its page; a movie drops down its menu (resume, start over, mark watched…)."""
-        if not self._items:
-            return
-        payload = self._items[self._index].payload
-        if isinstance(payload, Show):
-            self._host.open_show(payload)
-        else:
-            self._host.show_menu(payload, self._info.mapToGlobal(QPoint(0, self._info.height() + 6)))
+        if self._items:
+            self._host.open_details(self._items[self._index].payload)
+
+    def _open_options(self) -> None:
+        if self._items:
+            position = self._options.mapToGlobal(QPoint(0, self._options.height()))
+            self._host.show_menu(self._items[self._index].payload, position)
 
     def mouseReleaseEvent(self, event) -> None:
         if event.button() != Qt.MouseButton.LeftButton:
@@ -268,142 +253,145 @@ class HeroCarousel(QWidget):
 
     # ------------------------------------------------------------ painting
 
-    def _paint_cover(self, painter: QPainter, item: HeroItem, rect: QRectF) -> None:
-        step = 240  # coarse width steps: resizing the window must not decode a new image per pixel
-        request = QSize(math.ceil(rect.width() / step) * step, round(rect.height()))
+    def _paint_cover(self, painter: QPainter, item: HeroItem, rect: QRectF) -> bool:
+        if not item.image:
+            return False
+        # Bucket image requests so dragging the window does not decode once per pixel.
+        request = QSize(math.ceil(rect.width() / 160) * 160, math.ceil(rect.height() / 32) * 32)
         dpr = self.devicePixelRatioF()
         pixmap = self._host.images.get(item.image, request, dpr, self)
         if pixmap is not None:
-            excess = (request.width() - rect.width()) * dpr
-            source = QRectF(excess / 2, 0, rect.width() * dpr, rect.height() * dpr)
+            excess_x = (request.width() - rect.width()) * dpr
+            excess_y = (request.height() - rect.height()) * dpr
+            source = QRectF(excess_x / 2, excess_y / 2, rect.width() * dpr, rect.height() * dpr)
             painter.drawPixmap(rect, pixmap, source)
-        else:
-            paint_placeholder(painter, rect, item.title, dark=True)
+        return pixmap is not None
 
     def paintEvent(self, _event) -> None:
         if not self._items:
             return
         painter = QPainter(self)
-        painter.setRenderHints(
-            QPainter.RenderHint.Antialiasing | QPainter.RenderHint.SmoothPixmapTransform
-            | QPainter.RenderHint.TextAntialiasing
-        )
+        painter.setRenderHints(QPainter.RenderHint.Antialiasing | QPainter.RenderHint.SmoothPixmapTransform)
         card = self._card()
         item = self._items[self._index]
-        if theme.FLAT:
-            paint_shadow(painter, card, self.RADIUS, 0.9 if theme.SCHEME == "dark" else 0.35, feather=1.4, offset=8.0, layers=7)
-        else:
-            paint_shadow(painter, card, self.RADIUS, 1.8, feather=1.6, offset=14.0, layers=9)
+        previous = self._items[self._previous] if 0 <= self._previous < len(self._items) else None
+        base = previous.ambient if previous else item.ambient
+        ambient = theme.mix(base or theme.BG, item.ambient or theme.BG, self._fade)
+        painter.fillRect(card, QColor(ambient))
 
-        clip = QPainterPath()
-        clip.addRoundedRect(card, self.RADIUS, self.RADIUS)
-        painter.save()
-        painter.setClipPath(clip)
-        if 0 <= self._previous < len(self._items):
-            self._paint_cover(painter, self._items[self._previous], card)
+        art = card
+        if previous:
+            self._paint_cover(painter, previous, art)
         painter.setOpacity(self._fade)
-        self._paint_cover(painter, self._items[self._index], card)
+        if not self._paint_cover(painter, item, art):
+            painter.fillRect(art, QColor(ambient))
         painter.setOpacity(1.0)
 
-        # Cinematic grade: #121318 dissolves from the left edge through an eased ramp, so the
-        # type sits on solid shade while the picture opens up to the right.
-        base = QColor(18, 18, 20) if theme.FLAT else QColor(theme.BG)  # white type needs a dark grade, even in Light
-        ink = (base.red(), base.green(), base.blue())
-        side = QLinearGradient(card.left(), 0, card.right(), 0)
-        for stop, alpha in ((0.0, 255), (0.16, 248), (0.30, 214), (0.44, 150), (0.58, 84), (0.72, 34), (0.86, 6), (1.0, 0)):
-            side.setColorAt(stop, QColor(*ink, alpha))
-        painter.fillRect(card, side)
-        floor = QLinearGradient(0, card.top() + card.height() * 0.45, 0, card.bottom())
-        floor.setColorAt(0.0, QColor(*ink, 0))
-        floor.setColorAt(0.65, QColor(*ink, 120))
-        floor.setColorAt(1.0, QColor(*ink, 205))
+        shade = QLinearGradient(art.left(), 0, art.right(), 0)
+        for stop, alpha in ((0.0, 255), (0.13, 246), (0.35, 194), (0.52, 98), (0.70, 0)):
+            colour = QColor(ambient)
+            colour.setAlpha(alpha)
+            shade.setColorAt(stop, colour)
+        painter.fillRect(art, shade)
+        floor = QLinearGradient(0, card.height() * 0.48, 0, card.bottom())
+        for stop, alpha in ((0.0, 0), (0.46, 74), (0.76, 204), (1, 255)):
+            colour = QColor(theme.BG)
+            colour.setAlpha(alpha)
+            floor.setColorAt(stop, colour)
         painter.fillRect(card, floor)
-        crown = QLinearGradient(0, card.top(), 0, card.top() + card.height() * 0.28)  # darkens the top edge
-        crown.setColorAt(0.0, QColor(*ink, 90))
-        crown.setColorAt(1.0, QColor(*ink, 0))
-        painter.fillRect(card, crown)
-        light = QRadialGradient(QPointF(card.right() - card.width() * 0.12, card.top() + 10), card.width() * 0.45)
-        light.setColorAt(0.0, QColor(255, 255, 255, 34))  # a soft key light from the upper right
-        light.setColorAt(1.0, QColor(255, 255, 255, 0))
-        if not theme.FLAT:
-            painter.fillRect(card, light)
-        painter.restore()
 
-        # Ambient rim: 1px rgba(255,255,255,.12), a little brighter along the top edge.
-        painter.setBrush(Qt.BrushStyle.NoBrush)
-        painter.setPen(QPen(QColor(255, 255, 255, 31), 1))
-        painter.drawRoundedRect(card.adjusted(0.5, 0.5, -0.5, -0.5), self.RADIUS, self.RADIUS)
+        left = EDITORIAL_GUTTER
+        width = min(820, card.width() * 0.60 - left)
+        meta_font = theme.ui_font(13, QFont.Weight.Medium)
+        body_font = theme.ui_font(15)
+        synopsis = wrap_two_lines(item.synopsis, QFontMetricsF(body_font), min(480, width))
+        baseline = self._button_top - 18
+        if synopsis:
+            painter.setFont(body_font)
+            painter.setPen(QColor(theme.TEXT_SOFT))
+            for line in reversed(synopsis):
+                painter.drawText(QPointF(left, baseline), line)
+                baseline -= 22
+            baseline -= 6
+        painter.setFont(meta_font)
+        painter.setPen(QColor(theme.ACCENT))
+        metrics = QFontMetricsF(meta_font)
+        painter.drawText(QPointF(left, baseline), metrics.elidedText(item.meta, Qt.TextElideMode.ElideRight, width))
 
-        left = card.left() + self.TEXT_INSET
-        available = card.width() * 0.52
-        baseline = float(self._button_top) - 30
+        title_font = theme.display_font(max(54, min(112, round(card.width() * 0.060))))
+        painter.setFont(title_font)
+        painter.setPen(QColor(theme.TEXT))
+        lines = wrap_two_lines(item.title, QFontMetricsF(title_font), width)
+        leading = title_font.pixelSize() * 0.81
+        title_baseline = baseline - 26 - leading * max(0, len(lines) - 1)
+        for index, line in enumerate(lines):
+            painter.drawText(QPointF(left, title_baseline + leading * index), line)
 
-        # Meta line, then the title above it, then the kicker above that.
-        font = theme.ui_font(14)
-        metrics = QFontMetricsF(font)
-        painter.setFont(font)
-        painter.setPen(QColor(255, 255, 255, 185))
-        painter.drawText(QPointF(left, baseline), metrics.elidedText(item.meta, Qt.TextElideMode.ElideRight, available))
-        baseline -= metrics.height() + 6
-
-        font = theme.ui_font(38, QFont.Weight.Bold)
-        font.setLetterSpacing(QFont.SpacingType.AbsoluteSpacing, -0.5)
-        metrics = QFontMetricsF(font)
-        while metrics.horizontalAdvance(item.title) > available and font.pixelSize() > 22:
-            font.setPixelSize(font.pixelSize() - 2)
-            metrics = QFontMetricsF(font)
-        painter.setFont(font)
-        title = metrics.elidedText(item.title, Qt.TextElideMode.ElideRight, available)
-        origin = QPointF(left, baseline - metrics.descent())
-        painter.setPen(QColor(0, 0, 0, 110))
-        painter.drawText(origin + QPointF(0, 2), title)
-        painter.setPen(QColor("#FFFFFF"))
-        painter.drawText(origin, title)
-        baseline -= metrics.height() + 4
-
-        kicker = theme.ui_font(11, QFont.Weight.Bold)
-        kicker.setLetterSpacing(QFont.SpacingType.AbsoluteSpacing, 1.5)
-        painter.setFont(kicker)
-        spot = QPointF(left, baseline - QFontMetricsF(font).descent() + 2)
-        painter.setPen(QColor(255, 255, 255, 170) if theme.FLAT else QColor(theme.ACCENT))
-        painter.drawText(spot, item.eyebrow.upper())
+        if self.hasFocus():
+            painter.setPen(QPen(QColor(theme.ACCENT), 2))
+            painter.drawLine(QPointF(left, self._button_top - 8), QPointF(left + 28, self._button_top - 8))
 
         self._dots = []
-        if len(self._items) > 1:
-            x = card.right() - 36 - 14 * (len(self._items) - 1)
-            painter.setPen(Qt.PenStyle.NoPen)
-            for index in range(len(self._items)):
-                dot = QRectF(x + 14 * index - 3, card.bottom() - 36, 6, 6)
-                self._dots.append(dot)
-                painter.setBrush(QColor(255, 255, 255, 235 if index == self._index else 70))
-                painter.drawEllipse(dot)
+        painter.setPen(Qt.PenStyle.NoPen)
+        for index in range(len(self._items)) if len(self._items) > 1 else ():
+            dot = QRectF(card.right() - EDITORIAL_GUTTER - 26 * (len(self._items) - index - 1) - 16, self._button_top + 22, 16, 2)
+            self._dots.append(dot)
+            painter.fillRect(dot, QColor(theme.ACCENT if index == self._index else theme.BORDER))
         painter.end()
-        if item.tint is None and item.image:  # the picture arrived since the last look: take its colour
-            QTimer.singleShot(0, self._publish_tint)
 
 
 class HomePage(SmoothScrollArea):
-    """The Library: a featured carousel, then Continue Watching, TV Shows, Movies."""
+    """Theatre foyer with a featured title, a resume shelf and one collection."""
 
     HERO_SLIDES = 5
 
     def __init__(self, host, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self._host = host
-        content = AmbientPage()
+        content = QWidget()
         layout = QVBoxLayout(content)
-        layout.setContentsMargins(0, 18, 0, 56)
-        layout.setSpacing(30)
+        layout.setContentsMargins(0, 0, 0, 64)
+        layout.setSpacing(0)
 
         self.hero = HeroCarousel(host)
         self.hero.hide()
-        self.hero.tintChanged.connect(content.set_tint)
-        self.continue_row = CardRow("Continue Watching")
-        self.shows_row = CardRow("TV Shows", poster=True)
-        self.movies_row = CardRow("Movies", poster=True)
-        self.others_row = CardRow("Other Videos")
+        self.continue_row = CardRow("Continue Watching", poster=True, editorial=True)
+        self.atmosphere_row = CardRow("Atmosphere", poster=True)
+        self.atmosphere_row.hide()
+        host.somnium.profilesChanged.connect(self.reload_atmosphere)
+        self.curated_row = CardRow(curator.COLLECTIONS[0], poster=True)
+        self.curated_row.hide()
+        host.somnium.profilesChanged.connect(self.reload_curator)
+        self.collection = QWidget()
+        collection = QVBoxLayout(self.collection)
+        collection.setContentsMargins(EDITORIAL_GUTTER - CARD_INSET, 0, EDITORIAL_GUTTER - CARD_INSET, 0)
+        collection.setSpacing(24)
+        heading = QLabel("The Collection")
+        heading.setObjectName("pageTitle")
+        heading.setContentsMargins(CARD_INSET, 0, 0, 0)
+        collection.addWidget(heading)
+        collection.addWidget(Rule())
+        self.collection_grids: dict[str, CardGrid] = {}
+        for key, title in (("shows", "Shows"), ("movies", "Movies"), ("others", "Others")):
+            section = QWidget()
+            section_layout = QVBoxLayout(section)
+            section_layout.setContentsMargins(0, 0, 0, 0)
+            section_layout.setSpacing(10)
+            label = QLabel(title)
+            label.setObjectName("sectionTitle")
+            label.setContentsMargins(CARD_INSET, 0, 0, 0)
+            grid = CardGrid(poster=True, editorial=True)
+            self.collection_grids[key] = grid
+            section_layout.addWidget(label)
+            section_layout.addWidget(grid)
+            collection.addWidget(section)
+
         layout.addWidget(self.hero)
-        for row in (self.continue_row, self.shows_row, self.movies_row, self.others_row):
+        layout.addWidget(self.continue_row)
+        layout.addSpacing(38)
+        layout.addWidget(self.collection)
+        for row in (self.curated_row, self.atmosphere_row):
+            layout.addSpacing(28)
             layout.addWidget(row)
 
         self._empty = _EmptyState(host)
@@ -411,51 +399,113 @@ class HomePage(SmoothScrollArea):
         layout.addStretch(1)
         self.setWidget(content)
         backdrop.install(self)
+        self.verticalScrollBar().valueChanged.connect(
+            lambda value: self.hero.set_on_stage(value < self.hero.height()))
 
     def reload(self) -> None:
         library, card = self._host.library, self._host.make_card
         shows, movies, others = library.shows(), library.movies(), library.others()
         resume = library.continue_watching()
         recent = recently_added(library, shows, movies + others)
-        self.continue_row.set_cards([card(continue_card(m)) for m in resume])
-        self.shows_row.set_cards([card(show_card(s, poster=True, details=True)) for s in shows])
-        self.movies_row.set_cards([card(movie_card(m, poster=True, details=True)) for m in movies])
-        self.others_row.set_cards([card(movie_card(m)) for m in others])
+        self.continue_row.set_cards([card(self._resume_poster(m)) for m in resume])
+        films = [self._poster(movie_card(m, poster=True, details=True), library.media_details(m.id)) for m in movies]
+        series = [self._poster(show_card(show, poster=True, details=True), library.show_details(show.id)) for show in shows]
+        loose = [self._poster(movie_card(m, poster=True, details=True), None) for m in others]
+        for key, models in (("shows", series), ("movies", films), ("others", loose)):
+            grid = self.collection_grids[key]
+            grid.set_cards([card(model) for model in sorted(models, key=lambda model: model.title.casefold())])
+            grid.parentWidget().setVisible(bool(models))
+        self.collection.setVisible(bool(shows or movies or others))
         self.hero.set_items(self._hero_items(resume, recent))
         self._empty.setVisible(not (shows or movies or others))
         self._empty.refresh()
+        self.reload_atmosphere(movies=movies)
+        self.reload_curator(movies=movies)
+
+    def _resume_poster(self, media: Media) -> CardModel:
+        """A Continue Watching card with the poster of the movie, or of the episode's show."""
+        library = self._host.library
+        if media.show_id is not None:
+            show = library.show(media.show_id)
+            image = posters.poster_of_show(library, show) if show else None
+        else:
+            image = posters.poster_of_movie(library, media)
+        return replace(continue_card(media), image=image or media.image, poster=True, poster_art=bool(image),
+                       quiet=True, badge="")
+
+    @staticmethod
+    def _poster(model: CardModel, details: Details | None) -> CardModel:
+        native_cover = _existing(model.payload.cover_path)
+        image = native_cover or _existing(details.image_path if details else None)
+        return replace(model, image=image or model.image, poster_art=bool(image), quiet=True,
+                       subtitle=str(model.payload.year or ""))
+
+    def scroll_to_collection(self, key: str) -> None:
+        section = self.collection_grids[key].parentWidget()
+        if section.isVisibleTo(self.widget()):
+            self.verticalScrollBar().setValue(section.mapTo(self.widget(), QPoint()).y())
+
+    def reload_atmosphere(self, *, movies: list[Media] | None = None) -> None:
+        if movies is None:
+            movies = self._host.library.movies()
+        title, titles = self._host.somnium.atmosphere_shelf(movies)
+        self.atmosphere_row.set_title(title)
+        self.atmosphere_row.set_cards([self._host.make_card(replace(movie_card(m, poster=True, details=True), quiet=True)) for m in titles])
+
+    def reload_curator(self, *, movies: list[Media] | None = None) -> None:
+        matches = self._host.somnium.curated(curator.COLLECTIONS[0], movies)
+        self.curated_row.set_cards([
+            self._host.make_card(replace(movie_card(media, poster=True, details=True), subtitle=reason, quiet=True))
+            for media, reason in matches
+        ])
 
     def _hero_items(self, resume: list[Media], recent: list[Media | Show]) -> list[HeroItem]:
         items: list[HeroItem] = []
         seen: set[tuple[str, int]] = set()
-        for media in resume[:3]:
-            seen.add(("media", media.id))
-            if media.show_id is not None:
-                seen.add(("show", media.show_id))
-            left = "Watched" if media.is_finished else f"{format_duration(media.remaining)} left"
-            meta = "  ·  ".join(
-                p for p in ((media.episode_code, media.title, left) if media.is_episode else ("Movie", str(media.year or ""), left)) if p
-            )
-            items.append(HeroItem(media, "Continue Watching", media.heading, meta, media.image, "Resume" if media.in_progress else "Play", thumb_media_id=media.id))
-        for payload in recent:
+        library = self._host.library
+        for payload in [*resume[:3], *recent]:
             if len(items) >= self.HERO_SLIDES:
                 break
-            kicker = "Top Pick" if not any(i.eyebrow == "Top Pick" for i in items) else "Recently Added"
+            show = payload if isinstance(payload, Show) else library.show(payload.show_id) if payload.show_id else None
+            key = ("show", show.id) if show else ("media", payload.id)
+            if key in seen:
+                continue
+            seen.add(key)
             if isinstance(payload, Show):
-                if ("show", payload.id) in seen:
-                    continue
-                upcoming = self._host.library.next_up(payload.id)
-                image = payload.backdrop_path if ShowBanner.has_backdrop(payload) else payload.image
-                meta = "  ·  ".join(p for p in ("TV Show", str(payload.year or ""), payload.summary) if p)
-                items.append(HeroItem(
-                    payload, kicker, payload.title, meta, image,
-                    upcoming.label if upcoming else "Play", upcoming, payload.first_media_id,
-                ))
+                upcoming = library.next_up(payload.id)
+                details = library.show_details(payload.id)
+                media_id = upcoming.episode.id if upcoming else payload.first_media_id
+                title = payload.title
+                meta = "   ·   ".join(part for part in (str(payload.year or ""), payload.summary) if part)
+                action = upcoming.label if upcoming else "View series"
             else:
-                if ("media", payload.id) in seen:
-                    continue
-                meta = "  ·  ".join(p for p in ("Movie", str(payload.year or ""), format_duration(payload.total_duration)) if p)
-                items.append(HeroItem(payload, kicker, payload.title, meta, payload.image, "Play", thumb_media_id=payload.id))
+                upcoming = None
+                details = library.media_details(payload.id)
+                media_id = payload.id
+                title = payload.heading
+                length = f"{format_duration(payload.remaining)} left" if payload.in_progress else format_duration(payload.total_duration)
+                meta = "   ·   ".join(part for part in (payload.episode_code, str(payload.year or ""), length) if part)
+                action = "Resume" if payload.in_progress else "Play"
+
+            spoiler_media = payload if isinstance(payload, Media) else upcoming.episode if upcoming else None
+            limit = self._host.somnium.visible_until(spoiler_media) if spoiler_media else 0
+            frames = self._host.somnium.frames_for(media_id) if media_id is not None else []
+            frame = max((entry for entry in frames if (limit is None or entry.time <= limit)
+                         and _existing(entry.path)), key=lambda entry: entry.appeal, default=None)
+            wide_frame = None
+            ambient = None
+            if frame:
+                safe_wide = frame.hero_time is not None and (limit is None or frame.hero_time <= limit)
+                wide_frame = (_existing(frame.hero_path) if safe_wide else None) or frame.path
+                colour = next((swatch.get("rgb") for swatch in frame.palette if swatch.get("rgb")), None)
+                if colour and QColor(colour).isValid():
+                    ambient = theme.mix(theme.BG, colour, 0.15)
+            local_still = payload.thumb_path if isinstance(payload, Media) else payload.backdrop_path or payload.episode_image
+            cover = (_existing(details.backdrop_path if details else None)
+                     or wide_frame or _existing(local_still) or _existing(payload.image))
+            show_details = library.show_details(show.id) if show and isinstance(payload, Media) else None
+            synopsis = (details.plot if details else None) or (show_details.plot if show_details else None) or ""
+            items.append(HeroItem(payload, title, meta, cover, action, upcoming, media_id, synopsis, ambient))
         return items
 
     def refresh_empty_state(self) -> None:
@@ -516,48 +566,6 @@ class _EmptyState(QWidget):
             button.setVisible(not scanning)
 
 
-class GridPage(SmoothScrollArea):
-    """A titled, responsive grid of cards (the TV Shows and Movies tabs)."""
-
-    def __init__(
-        self, host, title: str, load: Callable[[], list[CardModel]], empty_text: str,
-        poster: bool = False, tint: str = "",
-    ) -> None:
-        super().__init__()
-        self._host, self._load = host, load
-        content = AmbientPage(tint)
-        self._title = QLabel(title)
-        self._title.setObjectName("pageTitle")
-        self._count = QLabel()
-        self._count.setObjectName("hint")
-        heading = QHBoxLayout()
-        heading.setSpacing(14)
-        heading.addWidget(self._title)
-        heading.addWidget(self._count, 0, Qt.AlignmentFlag.AlignBottom)
-        heading.addStretch(1)
-        self._grid = CardGrid(poster)
-        self._empty = QLabel(empty_text)
-        self._empty.setObjectName("hint")
-
-        layout = QVBoxLayout(content)
-        layout.setContentsMargins(theme.SIDE_MARGIN - CARD_INSET, 28, theme.SIDE_MARGIN - CARD_INSET, 48)
-        layout.setSpacing(18)
-        heading.setContentsMargins(CARD_INSET, 0, CARD_INSET, 0)
-        self._empty.setContentsMargins(CARD_INSET, 0, CARD_INSET, 0)
-        layout.addLayout(heading)
-        layout.addWidget(self._empty)
-        layout.addWidget(self._grid)
-        layout.addStretch(1)
-        self.setWidget(content)
-        backdrop.install(self)
-
-    def reload(self) -> None:
-        models = self._load()
-        self._grid.set_cards([self._host.make_card(model) for model in models])
-        self._count.setText(str(len(models)) if models else "")
-        self._empty.setVisible(not models)
-
-
 class SearchPage(SmoothScrollArea):
     """Results of the search box, grouped by kind."""
 
@@ -565,7 +573,7 @@ class SearchPage(SmoothScrollArea):
         super().__init__()
         self._host = host
         self._query = ""
-        content = AmbientPage()
+        content = QWidget()
         self._title = QLabel()
         self._title.setObjectName("pageTitle")
         self._title.setContentsMargins(CARD_INSET, 0, CARD_INSET, 0)
@@ -642,7 +650,7 @@ class ShowBanner(QWidget):
 
     playRequested = pyqtSignal()
     backRequested = pyqtSignal()
-    HEIGHT = 420
+    HEIGHT = 330
 
     def __init__(self, images: ImageLoader, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -660,9 +668,9 @@ class ShowBanner(QWidget):
         self._back.setIconSize(QSize(24, 24))
         self._back.setToolTip("Back (Esc)")
         self._back.setCursor(Qt.CursorShape.PointingHandCursor)
-        self._back.setFixedSize(44, 44)
+        self._back.setFixedSize(38, 38)
         self._back.setObjectName("backRound")
-        self._back.move(theme.SIDE_MARGIN - 8, 22)
+        self._back.move(theme.SIDE_MARGIN, 24)
         self._back.clicked.connect(self.backRequested)
 
         self._play = PlayButton(parent=self)
@@ -686,10 +694,18 @@ class ShowBanner(QWidget):
         self._play.setText(label)
         self._play.setEnabled(playable)
         self._play.adjustSize()
-        self._play.move(theme.SIDE_MARGIN, self.HEIGHT - 44 - self._play.height())
+        self._place_play()
         self._image = None
         self.set_image(image)
         self.update()
+
+    def _place_play(self) -> None:
+        self._play.move(theme.SIDE_MARGIN, self.height() - 28 - self._play.height())
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        self.setFixedHeight(max(302, min(420, round(self.width() * 0.30))))
+        self._place_play()
 
     @staticmethod
     def has_backdrop(show: Show) -> bool:
@@ -772,7 +788,7 @@ class ShowBanner(QWidget):
         painter.drawText(QPointF(left, baseline), QFontMetricsF(font).elidedText(self._meta, Qt.TextElideMode.ElideRight, available))
         baseline -= QFontMetricsF(font).height() + 8
 
-        font = theme.ui_font(52, QFont.Weight.ExtraBold)
+        font = theme.display_font(max(46, min(78, round(rect.width() * 0.057))))
         metrics = QFontMetricsF(font)
         while metrics.horizontalAdvance(self._title) > available and font.pixelSize() > 26:
             font.setPixelSize(font.pixelSize() - 2)
@@ -790,12 +806,13 @@ class EpisodeRow(QWidget):
     """One line of the episode list: number, frame, title, running time, play button."""
 
     playRequested = pyqtSignal(object, bool)  # media, from the beginning
+    scenesRequested = pyqtSignal(int)
     HEIGHT = 124
     _THUMB = QSize(176, 99)
 
     def __init__(
         self, media: Media, label: str, images: ImageLoader, details: Details | None = None,
-        parent: QWidget | None = None,
+        parent: QWidget | None = None, *, explore: bool = False,
     ) -> None:
         super().__init__(parent)
         self.media = media
@@ -834,10 +851,21 @@ class EpisodeRow(QWidget):
         self._restart.setVisible(media.in_progress)
         self._restart.clicked.connect(lambda: self.playRequested.emit(self.media, True))
 
+        self._explore = QToolButton(self)
+        self._explore.setIcon(icons.icon("film", theme.TEXT_DIM))
+        self._explore.setIconSize(QSize(20, 20))
+        self._explore.setAccessibleName("Scene Explorer")
+        self._explore.setToolTip("Scene Explorer")
+        self._explore.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._explore.setFixedSize(38, 38)
+        self._explore.setVisible(explore)
+        self._explore.clicked.connect(lambda: self.scenesRequested.emit(self.media.id))
+
     def apply_theme(self) -> None:
         if self._button.objectName() == "outline":
             self._button.setIcon(icons.icon("play", theme.TEXT_SOFT))
         self._restart.setIcon(icons.icon("restart", theme.TEXT_DIM))
+        self._explore.setIcon(icons.icon("film", theme.TEXT_DIM))
 
     def on_thumbnail(self, media_id: int, path: str) -> None:
         if path and media_id == self.media.id and not self._image:
@@ -849,6 +877,8 @@ class EpisodeRow(QWidget):
         y = (self.height() - self._button.height()) // 2
         self._button.move(self.width() - 20 - self._button.width(), y)
         self._restart.move(self._button.x() - 8 - self._restart.width(), y)
+        anchor = self._restart if self.media.in_progress else self._button
+        self._explore.move(anchor.x() - 8 - self._explore.width(), y)
 
     def mouseReleaseEvent(self, event) -> None:
         if event.button() == Qt.MouseButton.LeftButton and self.rect().contains(event.position().toPoint()):
@@ -897,7 +927,8 @@ class EpisodeRow(QWidget):
             icons.paint(painter, "check", badge, "#ffffff")
 
         left = thumb.right() + 22
-        right_limit = (self._restart.x() if self._restart.isVisible() else self._button.x()) - 18
+        leftmost = self._explore if self._explore.isVisible() else self._restart if self.media.in_progress else self._button
+        right_limit = leftmost.x() - 18
         width = max(60.0, right_limit - left)
         font = theme.ui_font(16, QFont.Weight.DemiBold)
         metrics = QFontMetricsF(font)
@@ -937,8 +968,9 @@ class EpisodeRow(QWidget):
 class SeasonBox(QComboBox):
     """The season drop-down, with a chevron painted where the style sheet leaves a gap."""
 
-    def __init__(self, parent: QWidget | None = None) -> None:
+    def __init__(self, parent: QWidget | None = None, *, icon_colour: str | None = None) -> None:
         super().__init__(parent)
+        self._icon_colour = icon_colour
         self.setView(QListView())  # a plain list view honours the style sheet's item padding
         self.setMaxVisibleItems(12)
 
@@ -947,7 +979,8 @@ class SeasonBox(QComboBox):
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
         side = 16.0
-        icons.paint(painter, "chevron-down", QRectF(self.width() - side - 12, (self.height() - side) / 2, side, side))
+        icons.paint(painter, "chevron-down", QRectF(self.width() - side - 12, (self.height() - side) / 2, side, side),
+                    self._icon_colour)
         painter.end()
 
 
@@ -969,7 +1002,7 @@ class ShowPage(SmoothScrollArea):
         self._rows: list[EpisodeRow] = []
         self._details: Details | None = None
 
-        content = AmbientPage()
+        content = QWidget()
         self.banner = ShowBanner(host.images)
         self.banner.playRequested.connect(self._play_next)
         self.banner.backRequested.connect(host.go_back)
@@ -1077,10 +1110,12 @@ class ShowPage(SmoothScrollArea):
         self._rows = []
         episodes = self._host.library.episodes(self._show.id, season)
         fetched = self._host.library.episode_details(self._show.id)
+        explore = self._host.somnium.enabled
         for index, episode in enumerate(episodes, start=1):
             label = str(episode.episode) if episode.episode is not None else str(index)
-            row = EpisodeRow(episode, label, self._host.images, fetched.get(episode.id))
+            row = EpisodeRow(episode, label, self._host.images, fetched.get(episode.id), explore=explore)
             row.playRequested.connect(self._host.play)
+            row.scenesRequested.connect(self._host.explore_scenes)
             self._host.thumbs.thumbnailReady.connect(row.on_thumbnail)
             self._list.addWidget(row)
             self._rows.append(row)
@@ -1105,8 +1140,8 @@ def _plot_label() -> QLabel:
     label = QLabel()
     label.setObjectName("plot")
     label.setWordWrap(True)
-    label.setMaximumWidth(920)
-    label.setContentsMargins(theme.SIDE_MARGIN, 4, theme.SIDE_MARGIN, 8)
+    label.setMaximumWidth(760)
+    label.setContentsMargins(theme.SIDE_MARGIN, 12, theme.SIDE_MARGIN, 12)
     label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
     label.hide()
     return label
@@ -1120,7 +1155,7 @@ class MovieDetailPage(SmoothScrollArea):
         self._host = host
         self._media: Media | None = None
 
-        content = AmbientPage()
+        content = QWidget()
         self.banner = ShowBanner(host.images)
         self.banner.playRequested.connect(self._play)
         self.banner.backRequested.connect(host.go_back)
@@ -1128,6 +1163,22 @@ class MovieDetailPage(SmoothScrollArea):
         self._facts = QLabel()
         self._facts.setObjectName("hint")
         self._facts.setContentsMargins(theme.SIDE_MARGIN, 0, theme.SIDE_MARGIN, 0)
+        self.explore = QPushButton("Scene Explorer")
+        self.explore.setObjectName("outline")
+        self.explore.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.explore.clicked.connect(lambda: self._media is not None and host.explore_scenes(self._media.id))
+        actions = QHBoxLayout()
+        actions.setContentsMargins(theme.SIDE_MARGIN, 12, theme.SIDE_MARGIN, 0)
+        actions.addWidget(self.explore)
+        self.cinematic = QPushButton("Cinematic DNA…")
+        self.cinematic.setObjectName("outline")
+        self.cinematic.clicked.connect(lambda: self._media is not None and host.show_cinematic_dna(self._media.id))
+        actions.addWidget(self.cinematic)
+        self.preview = QPushButton("Preview…")
+        self.preview.setObjectName("outline")
+        self.preview.clicked.connect(lambda: self._media is not None and host.preview_title(self._media.id))
+        actions.addWidget(self.preview)
+        actions.addStretch(1)
 
         layout = QVBoxLayout(content)
         layout.setContentsMargins(0, 0, 0, 56)
@@ -1135,6 +1186,7 @@ class MovieDetailPage(SmoothScrollArea):
         layout.addWidget(self.banner)
         layout.addWidget(self._plot)
         layout.addWidget(self._facts)
+        layout.addLayout(actions)
         layout.addStretch(1)
         self.setWidget(content)
         backdrop.install(self)
@@ -1173,8 +1225,8 @@ class MovieDetailPage(SmoothScrollArea):
             line, label = ("Watched", "Watch Again") if media.is_finished else ("", "Play")
         image = (
             _existing(details.backdrop_path if details else None)
+            or _existing(media.image)
             or _existing(details.image_path if details else None)
-            or media.image
         )
         self.banner.set_content(title, "  ·  ".join(meta), line, label, True, image)
         plot = details.plot if details and details.plot else ""
@@ -1185,6 +1237,9 @@ class MovieDetailPage(SmoothScrollArea):
             facts.append(f"Released {details.air_date}")
         self._facts.setText("  ·  ".join(facts))
         self._facts.setVisible(bool(facts))
+        self.explore.setVisible(self._host.somnium.enabled)
+        self.cinematic.setVisible(self._host.somnium.enabled)
+        self.preview.setVisible(self._host.somnium.previews_enabled)
         if not media.image:
             self._host.thumbs.prioritise([media])
         return True

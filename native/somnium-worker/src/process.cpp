@@ -102,7 +102,9 @@ RunResult run(const std::vector<std::string>& argv, const RunOptions& options) {
     set_nonblocking(out.read);
     set_nonblocking(err.read);
 
-    const auto deadline = std::chrono::steady_clock::now() + options.timeout;
+    auto deadline = std::chrono::steady_clock::now() + options.timeout;
+    auto paused_since = std::chrono::steady_clock::time_point{};
+    bool paused = false;
     char buffer[65536];
     bool killed = false;
     auto kill_child = [&] {
@@ -113,12 +115,24 @@ RunResult run(const std::vector<std::string>& argv, const RunOptions& options) {
     };
 
     while (out.read >= 0 || err.read >= 0) {
+        const bool hold = options.pause && options.pause->load();
+        if (!killed && paused != hold) {
+            const auto now = std::chrono::steady_clock::now();
+            if (hold) {
+                ::kill(pid, SIGSTOP);
+                paused_since = now;
+            } else {
+                deadline += now - paused_since;
+                ::kill(pid, SIGCONT);
+            }
+            paused = hold;
+        }
         pollfd fds[3];
         int n = 0;
         int out_index = -1, err_index = -1, in_index = -1;
         if (out.read >= 0) { out_index = n; fds[n++] = {out.read, POLLIN, 0}; }
         if (err.read >= 0) { err_index = n; fds[n++] = {err.read, POLLIN, 0}; }
-        if (in.write >= 0) { in_index = n; fds[n++] = {in.write, POLLOUT, 0}; }
+        if (in.write >= 0 && !paused) { in_index = n; fds[n++] = {in.write, POLLOUT, 0}; }
         const int ready = poll(fds, n, 100);
         if (ready < 0 && errno != EINTR) break;
 
@@ -126,7 +140,7 @@ RunResult run(const std::vector<std::string>& argv, const RunOptions& options) {
             result.cancelled = true;
             kill_child();
         }
-        if (std::chrono::steady_clock::now() > deadline) {
+        if (!paused && std::chrono::steady_clock::now() > deadline) {
             result.timed_out = true;
             kill_child();
         }
@@ -158,6 +172,7 @@ RunResult run(const std::vector<std::string>& argv, const RunOptions& options) {
         }
     }
     in.close_write();
+    if (paused && !killed) ::kill(pid, SIGCONT);
 
     int status = 0;
     while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}

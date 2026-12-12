@@ -14,10 +14,6 @@ namespace somnium {
 
 namespace {
 
-constexpr const char* kToneMap =
-    "zscale=t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,tonemap=tonemap=hable:desat=0,"
-    "zscale=t=bt709:m=bt709:r=tv,format=yuv420p,";
-
 int height_for(int width, const ProbeInfo& probe) {
     double aspect = probe.display_aspect;
     if (aspect <= 0.0 && probe.height > 0) aspect = double(probe.width) / probe.height;
@@ -117,6 +113,7 @@ std::expected<void, FramesError> write_jpeg(const std::string& path, const Probe
             RunOptions run_options;
             run_options.timeout = std::chrono::seconds(90);
             run_options.cancel = cancel;
+            run_options.pause = options.pause;
             const auto result = run(argv, run_options);
             std::error_code ec;
             if (result.ok() && fs::file_size(partial, ec) > 0 && !ec) {
@@ -231,6 +228,7 @@ std::expected<Decoded, FramesError> decode_keyframe(const std::string& path, con
             RunOptions run_options;
             run_options.timeout = std::chrono::seconds(60);
             run_options.cancel = cancel;
+            run_options.pause = options.pause;
             run_options.max_output = expected * 2;
             auto result = run(argv, run_options);
             if (result.cancelled) return std::unexpected(FramesError{"cancelled", "cancelled"});

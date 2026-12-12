@@ -4,17 +4,26 @@
 #
 #   1. detects the platform: a Linux distribution (/etc/os-release) gets missing system
 #      packages installed with apt, dnf, pacman or zypper (sudo only if something is
-#      missing); Windows 10/11 (Git Bash/MSYS2/Cygwin, or run.bat) gets Python, VLC,
-#      FFmpeg and aria2 (the torrent engine for Browse) installed with winget. All missing
+#      missing): VLC, FFmpeg, aria2, git, Qt's X11 libraries, and CMake/Ninja/a C++ compiler
+#      for Somnium's native engine and the Whisper build. Windows 10/11 (Git Bash/MSYS2/Cygwin,
+#      or run.bat) gets Python, VLC, FFmpeg and aria2 installed with winget. All missing
 #      Linux packages go in one command, so sudo asks for the password once.
-#   2. creates .venv and installs requirements.txt (re-checked on every launch); clones yt-dlp (the
-#      Paste Link engine) next to the Chrysa folder if it is not there yet
-#   3. Linux: installs the Chrysa icon and ~/.local/share/applications/chrysa.desktop
+#   2. creates .venv and installs requirements.txt (re-checked on every launch); clones yt-dlp's
+#      newest release (Veil's Paste Link engine) next to the Chrysa folder if it is not there yet
+#   3. builds Somnium's analysis engine (native/somnium-worker) when it is missing or changed, and
+#      offers Somnium's local AI models once (CLIP visual search, Whisper transcription; ~220 MB)
+#   4. Linux: installs the Chrysa icon and ~/.local/share/applications/chrysa.desktop
 #      Windows: adds a Chrysa shortcut to the Start menu
-#   4. starts Chrysa (Linux: on X11/XWayland, QT_QPA_PLATFORM=xcb)
+#   5. starts Chrysa (Linux: on X11/XWayland, QT_QPA_PLATFORM=xcb). Each time it opens, Chrysa looks
+#      for a new version on GitHub in the background and asks before installing it, and keeps
+#      yt-dlp on its newest release without asking ("Veil is Updated").
 #
-# Usage:  ./run.sh [--setup-only] [--skip-system-deps] [--ask-shortcut] [chrysa options…]
+# Usage:  ./run.sh [--setup-only] [--skip-system-deps] [--ask-shortcut]
+#                  [--with-models | --without-models] [chrysa options…]
 #         ./run.sh --scan --list        # headless: rescan and print the library
+#
+# Install on a new machine (updates then work by themselves):
+#         git clone https://github.com/AliAhmed-ui/Chrysa.git && ./Chrysa/run.sh --setup-only
 #
 set -Eeuo pipefail
 
@@ -34,6 +43,7 @@ DESKTOP_FILE="$HOME/.local/share/applications/chrysa.desktop"
 
 SETUP_ONLY=0
 ASK_SHORTCUT=0
+MODELS=""  # yes | no | "" (ask once in a terminal)
 SKIP_SYSTEM_DEPS="${CHRYSA_SKIP_SYSTEM_DEPS:-0}"
 APP_ARGS=()
 for arg in "$@"; do
@@ -41,8 +51,10 @@ for arg in "$@"; do
         --setup-only) SETUP_ONLY=1 ;;
         --skip-system-deps) SKIP_SYSTEM_DEPS=1 ;;
         --ask-shortcut) ASK_SHORTCUT=1 ;;
+        --with-models) MODELS=yes ;;
+        --without-models) MODELS=no ;;
         -h|--help)
-            sed -n "2,16p" "$RUN_SH" | sed 's/^# \{0,1\}//'
+            sed -n "2,27p" "$RUN_SH" | sed 's/^# \{0,1\}//'
             exit 0 ;;
         *) APP_ARGS+=("$arg") ;;
     esac
@@ -154,8 +166,9 @@ missing_packages() {
     case "$1" in
         apt)
             # vlc: player + libVLC; ffmpeg: thumbnails and durations; python3-venv/-pip:
-            # the virtualenv; the xcb/GL/font libraries are what Qt 6's X11 plugin loads.
-            for pkg in vlc ffmpeg aria2 python3 python3-venv python3-pip \
+            # the virtualenv; the xcb/GL/font libraries are what Qt 6's X11 plugin loads;
+            # git: updates; cmake/ninja/g++: Somnium's engine and the Whisper build.
+            for pkg in vlc ffmpeg aria2 git cmake ninja-build g++ python3 python3-venv python3-pip \
                     libxcb-cursor0 libxkbcommon-x11-0 libxcb-icccm4 libxcb-image0 libxcb-keysyms1 \
                     libxcb-render-util0 libxcb-shape0 libxcb-xinerama0 libegl1 libgl1 \
                     libfontconfig1 libdbus-1-3 libnotify-bin \
@@ -164,7 +177,7 @@ missing_packages() {
                 dpkg-query -W -f='${db:Status-Status}\n' "$pkg" 2>/dev/null | grep -qx installed || echo "$pkg"
             done ;;
         dnf)
-            for pkg in vlc aria2 python3 python3-pip xcb-util-cursor xcb-util-image xcb-util-keysyms \
+            for pkg in vlc aria2 git cmake ninja-build gcc-c++ python3 python3-pip xcb-util-cursor xcb-util-image xcb-util-keysyms \
                     xcb-util-renderutil xcb-util-wm libxkbcommon-x11 mesa-libEGL mesa-libGL \
                     fontconfig dbus-libs libnotify; do
                 rpm -q --quiet "$pkg" 2>/dev/null || echo "$pkg"
@@ -178,7 +191,7 @@ missing_packages() {
             # Either Fedora's ffmpeg-free or RPM Fusion's ffmpeg provides the binaries.
             command -v ffmpeg >/dev/null 2>&1 && command -v ffprobe >/dev/null 2>&1 || echo ffmpeg-free ;;
         pacman)
-            for pkg in vlc ffmpeg aria2 python python-pip xcb-util-cursor xcb-util-image xcb-util-keysyms \
+            for pkg in vlc ffmpeg aria2 git cmake ninja gcc python python-pip xcb-util-cursor xcb-util-image xcb-util-keysyms \
                     xcb-util-renderutil xcb-util-wm libxkbcommon-x11 libglvnd fontconfig dbus libnotify polkit; do
                 pacman -Qq "$pkg" >/dev/null 2>&1 || echo "$pkg"
             done
@@ -187,7 +200,7 @@ missing_packages() {
                 echo vlc-plugins-all
             fi ;;
         zypper)
-            for pkg in vlc ffmpeg aria2 python3 python3-pip libxcb-cursor0 libxcb-icccm4 libxcb-image0 \
+            for pkg in vlc ffmpeg aria2 git cmake ninja gcc-c++ python3 python3-pip libxcb-cursor0 libxcb-icccm4 libxcb-image0 \
                     libxcb-keysyms1 libxcb-render-util0 libxcb-shape0 libxkbcommon-x11-0 libEGL1 \
                     libGL1 fontconfig libnotify-tools; do
                 rpm -q --quiet "$pkg" 2>/dev/null || echo "$pkg"
@@ -313,7 +326,7 @@ ensure_system_dependencies() {
     local manager missing=() command
     manager="$(detect_package_manager)"
     if [[ "$manager" == unknown ]]; then
-        warn "Unsupported distribution: install VLC (with libVLC), FFmpeg, aria2, Python 3.10+ (venv, pip) and Qt's xcb libraries yourself."
+        warn "Unsupported distribution: install VLC (with libVLC), FFmpeg, aria2, git, CMake, a C++ compiler, Python 3.10+ (venv, pip) and Qt's xcb libraries yourself."
         return 0
     fi
     mapfile -t missing < <(missing_packages "$manager")
@@ -426,8 +439,8 @@ build_somnium_worker() {
 
 ensure_ytdlp() {
     # Veil's Paste Link imports the yt-dlp *source checkout* next to the Chrysa folder (chrysa/ytdlp.py),
-    # never a pip or system copy. Clone it once if it is missing; it is never updated behind your back
-    # (update it with:  git -C ../yt-dlp pull). CHRYSA_YTDLP_DIR points somewhere else instead.
+    # never a pip or system copy. Clone its newest release once if it is missing; Chrysa itself keeps it on
+    # the newest release afterwards (chrysa.updater.update_ytdlp). CHRYSA_YTDLP_DIR points somewhere else.
     local target="${CHRYSA_YTDLP_DIR:-$(dirname -- "$APP_DIR")/yt-dlp}"
     [[ -f "$target/yt_dlp/__init__.py" ]] && return 0
     if [[ -n "${CHRYSA_YTDLP_DIR:-}" ]]; then
@@ -442,9 +455,38 @@ ensure_ytdlp() {
         warn "git is not installed, so yt-dlp (Paste Link's engine) could not be fetched. Install git and run ./run.sh again."
         return 0
     fi
-    log "Fetching yt-dlp (the Paste Link engine) into $target…"
-    git clone --quiet --depth 1 https://github.com/yt-dlp/yt-dlp.git "$target" \
-        || warn "Could not clone yt-dlp (offline?). Paste Link will work once it is there: run ./run.sh again."
+    local release branch=()
+    release="$(git ls-remote --tags --refs https://github.com/yt-dlp/yt-dlp.git 2>/dev/null \
+        | sed -n 's|.*refs/tags/\([0-9]\{4\}\.[0-9][0-9]\.[0-9][0-9]\(\.[0-9]*\)\{0,1\}\)$|\1|p' | sort -V | tail -n 1)"
+    [[ -n "$release" ]] && branch=(--branch "$release")
+    log "Fetching yt-dlp ${release:-(latest)} (the Paste Link engine) into $target…"
+    git clone --quiet --depth 1 "${branch[@]}" https://github.com/yt-dlp/yt-dlp.git "$target" \
+        || warn "Could not clone yt-dlp (offline?). Chrysa fetches it by itself once it is online."
+}
+
+install_somnium_models() {
+    # Somnium's optional local AI: CLIP ViT-B/32 (Scene Search) and Whisper base (transcription), ~220 MB, CPU only.
+    # Asked once in a terminal (the answer is remembered); --with-models / --without-models answer without asking.
+    # Never stops Chrysa from starting: Settings ▸ Somnium can install them later.
+    local file="$DATA_DIR/.somnium-models" answer="$MODELS"
+    (( IS_WINDOWS )) && return 0  # Somnium's engine is Linux-only, so the models would sit unused
+    "$VENV_PY" -m chrysa.somnium.models --status >/dev/null 2>&1 && return 0
+    if [[ -z "$answer" ]]; then
+        answer="$(cat "$file" 2>/dev/null || true)"
+        if [[ -z "$answer" ]]; then
+            (( INTERACTIVE )) || return 0
+            while [[ "${answer,,}" != y* && "${answer,,}" != n* ]]; do
+                read -r -p "[chrysa] Install Somnium's local AI models (visual search + transcription, ~220 MB)? [y/n] " answer || return 0
+            done
+            [[ "${answer,,}" == y* ]] && answer=yes || answer=no
+            mkdir -p "$DATA_DIR"
+            echo "$answer" > "$file"
+        fi
+    fi
+    [[ "$answer" == yes ]] || return 0
+    log "Installing Somnium's local AI models (this happens once)…"
+    "$VENV_PY" -m chrysa.somnium.models --install \
+        || warn "Some Somnium models were not installed; Settings ▸ Somnium can try again. Chrysa works without them."
 }
 
 check_aria2() {
@@ -623,6 +665,7 @@ check_ffmpeg
 check_aria2
 check_qt
 build_somnium_worker
+install_somnium_models
 install_desktop_integration
 ask_desktop_shortcut
 

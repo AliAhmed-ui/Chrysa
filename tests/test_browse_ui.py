@@ -37,6 +37,7 @@ def results():
 
 class BrowseCase:
     design = ""
+    confirmation_hint = "Press D again"
 
     @classmethod
     def setUpClass(cls):
@@ -98,7 +99,7 @@ class BrowseCase:
                 mock.patch("chrysa.acquire.library_match", return_value="The Incredible Hulk (2008)"):
             self.page.start_download(found[0].target_url)
             self.assertEqual(started, [])
-            self.assertIn("Press D again", self.page.status.text())
+            self.assertIn(self.confirmation_hint, self.page.status.text())
             self.page.start_download(found[0].target_url)
         self.assertEqual(len(started), 1)
 
@@ -160,6 +161,43 @@ class ClassicBrowse(BrowseCase, unittest.TestCase):
 @unittest.skipUnless(HAVE_QT, "PyQt6 not installed")
 class AppleBrowse(BrowseCase, unittest.TestCase):
     design = "ui_apple"
+    confirmation_hint = "Choose Download again"
+
+    def test_rich_rows_paint_and_detail_follows_the_highlight(self):
+        self.page.set_results(results())
+        self.assertTrue(self.page.selection.isVisible())
+        self.assertTrue(self.page.detail.isVisible(), "the release report is open from the start")
+        super().test_rich_rows_paint_and_detail_follows_the_highlight()
+
+    def test_expanded_release_report_can_scroll_at_minimum_size_with_downloads(self):
+        self.page.resize(960, 640)
+        self.page.set_results(results())
+        self.page._add_row("Downloading")
+        QApplication.processEvents()
+        self.assertGreaterEqual(self.page.detail.height(), 216)
+        self.page.selection.ensureWidgetVisible(self.page.detail)
+        self.assertGreater(self.page.selection.verticalScrollBar().maximum(), 0)
+
+
+    def test_the_orb_runs_while_a_search_is_out(self):
+        page = self.page
+        page.internet_allowed = True
+        page.search_box.setEnabled(True)
+        page.search_box.setText("heat")
+        with mock.patch.object(self.view.SearchWorker, "start"):
+            page._run_search(correct=False)
+        self.assertTrue(page.orb.isVisible())
+        page._on_found(page._request_id, results())
+        self.assertFalse(page.orb.isVisible())
+
+    def test_rows_show_health_speed_and_swarm(self):
+        from chrysa import presentation
+
+        self.page.set_results(results())
+        candidate = next(r.candidate for r in results() if r.candidate is not None)
+        self.assertTrue(presentation.status_segments(candidate))
+        item = self.page.results.item(0)
+        self.assertEqual(self.page.results.sizeHintForIndex(self.page.results.indexFromItem(item)).height(), 84)
 
 
 if __name__ == "__main__":

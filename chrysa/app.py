@@ -50,7 +50,9 @@ def run_gui(args) -> int:
     server_name = f"chrysa-{os.getuid()}"
     lock = QLockFile(str(paths.data_dir / "chrysa.lock"))
     lock.setStaleLockTime(0)  # a lock left by a crashed process is detected by its dead PID
-    if not lock.tryLock(100):
+    # A copy started by the updater waits for the old one to quit instead of handing over to it.
+    restarted = os.environ.pop("CHRYSA_RESTARTED", "") == "1"
+    if not lock.tryLock(30000 if restarted else 100):
         socket = QLocalSocket()
         socket.connectToServer(server_name)
         if socket.waitForConnected(1500):

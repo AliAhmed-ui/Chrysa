@@ -3,15 +3,18 @@
 from __future__ import annotations
 
 import logging
+import os
 import threading
 from collections.abc import Iterable
+from concurrent.futures import ThreadPoolExecutor
 
 from PyQt6.QtCore import QObject, QThread, pyqtSignal
 
-from .. import intro
+from .. import intro, posters
 from ..library import Library
 from ..metadata import fetch_missing_details
-from ..updater import check_for_update
+from .. import ytdlp
+from ..updater import check_for_update, update_ytdlp
 from ..models import Media, Show
 from ..subtitles import fetch_missing_subtitles
 from ..thumbnails import PRIORITY_BACKGROUND, PRIORITY_HOME, PRIORITY_VISIBLE, ThumbnailWorkers
@@ -89,6 +92,57 @@ class DetailsWorker(QThread):
             self._library.db.close()
 
 
+class PosterService(QObject):
+    """Finds posters for what Veil downloads, one lookup at a time on its own thread (see :mod:`chrysa.posters`)."""
+
+    logLine = pyqtSignal(str, str)  # level, message
+    postersAttached = pyqtSignal(int)  # how many Library titles just got a poster
+
+    def __init__(self, library: Library, parent: QObject | None = None) -> None:
+        super().__init__(parent)
+        self._library = library
+        self._pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="chrysa-posters")
+        self._stopping = threading.Event()
+        self._asked: set[tuple[str, str, int | None]] = set()  # looked up this session
+        if os.environ.get("CHRYSA_NO_POSTER_FETCH") == "1":  # the UI tests
+            self._stopping.set()
+
+    def prefetch(self, kind: str, title: str, year: int | None) -> None:
+        """A download of *title* started: have its poster ready before the file lands."""
+        key = (kind, title, year)
+        if self._stopping.is_set() or key in self._asked:
+            return
+        self._asked.add(key)
+        self._pool.submit(self._run_prefetch, kind, title, year)
+
+    def attach(self, paths: Iterable[str]) -> None:
+        """Files a download created are now in the Library: give their movie or show a poster."""
+        if not self._stopping.is_set():
+            self._pool.submit(self._run_attach, list(paths))
+
+    def _run_prefetch(self, kind: str, title: str, year: int | None) -> None:
+        try:
+            posters.prefetch(str(self._library.paths.metadata), kind, title, year, self.logLine.emit)
+        except Exception as error:  # offline or an odd answer: attaching tries again when the file lands
+            self.logLine.emit("WARN", f"Poster for {title}: {type(error).__name__}: {error}")
+
+    def _run_attach(self, paths: list[str]) -> None:
+        try:
+            items = self._library.media_under(paths)
+            count = posters.attach(self._library, items, self.logLine.emit, should_stop=self._stopping.is_set)
+        except Exception as error:
+            self.logLine.emit("WARN", f"Attaching posters failed: {type(error).__name__}: {error}")
+            return
+        finally:
+            self._library.db.close()  # this thread's own connection; the next job opens another
+        if count:
+            self.postersAttached.emit(count)
+
+    def shutdown(self) -> None:
+        self._stopping.set()
+        self._pool.shutdown(wait=False, cancel_futures=True)
+
+
 class UpdateWorker(QThread):
     """Checks GitHub for a newer Chrysa and installs it (git installs), off the UI thread."""
 
@@ -100,6 +154,16 @@ class UpdateWorker(QThread):
 
     def run(self) -> None:
         self.finishedCheck.emit(check_for_update(self._apply, should_stop=self.isInterruptionRequested))
+
+
+class YtdlpUpdateWorker(QThread):
+    """Moves Veil's yt-dlp checkout to yt-dlp's newest release (or fetches it when missing), off the UI thread."""
+
+    finishedUpdate = pyqtSignal(object)  # UpdateResult
+
+    def run(self) -> None:
+        default = ytdlp.default_dir() if not os.environ.get(ytdlp.ENV_VAR) else None
+        self.finishedUpdate.emit(update_ytdlp(ytdlp.checkout_dir(), default, should_stop=self.isInterruptionRequested))
 
 
 class ThumbnailService(QObject):

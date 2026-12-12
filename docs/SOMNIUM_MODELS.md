@@ -1,9 +1,23 @@
 # Somnium — models
 
-**No AI model is used, downloaded or required today.** Everything Somnium does in Phase 1 (probing,
-fingerprints, frame measurement and selection) is deterministic signal processing in the native worker.
+Probing, shot detection, thumbnails, audio measurement and subtitle-based dialogue search use deterministic
+signal processing. Two optional specialised models are available from Somnium Settings.
 
-## Policy for when models arrive (Phase 3)
+| Model | Purpose | Distribution | Provider |
+| --- | --- | --- | --- |
+| CLIP ViT-B/32, Xenova quantized ONNX, pinned revision `6b7c523…` | Visual Scene Search | 155.85 MB of MIT-licensed weights and tokenizer, plus CPU packages | ONNX Runtime CPU |
+| Whisper base multilingual Q5_1, whisper.cpp 1.9.6 | Generate local subtitles on request | 59.71 MB of MIT-licensed weights plus a 10.06 MB verified source archive | whisper.cpp CPU |
+
+Both installs stay under Chrysa’s data directory and verify the model files with SHA-256. Runtime
+files and weights can be removed individually from Settings. Vision batches and spoken-language
+recognition run in cancellable subprocesses. A search loads only the CLIP text tower, and embeddings
+remain searchable without loading the vision tower.
+
+Sources: [CLIP conversion](https://huggingface.co/Xenova/clip-vit-base-patch32),
+[Whisper weights](https://huggingface.co/ggerganov/whisper.cpp/blob/main/ggml-base-q5_1.bin),
+[whisper.cpp 1.9.6](https://github.com/ggml-org/whisper.cpp/releases/tag/v1.9.6).
+
+## Installation and runtime policy
 
 * **Nothing is downloaded silently.** Settings ▸ Somnium will list each model with its purpose, source,
   licence, download size, memory needs and supported execution providers *before* anything is fetched.
@@ -19,10 +33,10 @@ fingerprints, frame measurement and selection) is deterministic signal processin
 * **Everything else keeps working without them.** Frames, the Scene Explorer and subtitle-based dialogue
   search (Phase 2) need no model.
 
-## Candidates to evaluate (not chosen yet)
+## Candidates for further comparison
 
-These are candidates to benchmark on this hardware, not decisions. Sizes and licences must be checked
-against the actual files when Phase 3 starts.
+The initial release uses the CPU models above. These alternatives remain candidates for wider quality and
+performance comparisons, including whether GPU use would justify competing for 4 GiB of shared VRAM.
 
 | Purpose | Candidates | Runtime | Notes to verify |
 | --- | --- | --- | --- |

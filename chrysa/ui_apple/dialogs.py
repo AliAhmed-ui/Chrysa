@@ -21,6 +21,7 @@ from PyQt6.QtWidgets import (
 from ..config import default_media_dir
 from ..library import Library
 from ..models import plural
+from .signature import Rule
 
 
 class FoldersDialog(QDialog):
@@ -65,6 +66,7 @@ class FoldersDialog(QDialog):
         layout.setSpacing(14)
         layout.addWidget(title)
         layout.addWidget(hint)
+        layout.addWidget(Rule())
         layout.addWidget(self._list, 1)
         layout.addLayout(buttons)
         self._refresh()

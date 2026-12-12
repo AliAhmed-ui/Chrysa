@@ -1,25 +1,23 @@
-"""The embedded video player: libVLC rendering into a Qt widget, with controls.
-
-libVLC draws straight into the X11 window of :class:`VideoSurface`, so nothing
-Qt paints can be blended over the picture. The title bar and the control bar are
-therefore opaque sibling widgets stacked above the surface; they slide out of
-the way when the mouse rests.
-"""
+"""Embedded libVLC playback with native Signature control overlays."""
 
 from __future__ import annotations
 
 import os
+import json
 import shlex
 import sys
 import time
+from bisect import bisect_right
+from collections.abc import Callable
 from pathlib import Path
 
-from PyQt6.QtCore import QPoint, QPointF, QRectF, QSize, Qt, QTimer, pyqtSignal
+from PyQt6.QtCore import QEasingCurve, QPoint, QPointF, QRect, QRectF, QSize, Qt, QTimer, QVariantAnimation, pyqtSignal
 from PyQt6.QtGui import QAction, QActionGroup, QColor, QPainter
 from PyQt6.QtWidgets import (
     QApplication,
     QFrame,
     QHBoxLayout,
+    QInputDialog,
     QLabel,
     QMenu,
     QMessageBox,
@@ -35,15 +33,20 @@ from ..config import SAVE_INTERVAL_MS, SKIP_SECONDS
 from ..library import Library
 from ..models import Media, format_clock
 from ..skip_control import SkipIntroControl
+from ..somnium import playback
+from ..somnium.store import TimelineFrame
 from ..subtitles import ExternalSubtitle, find_external_subtitles
 from . import icons, theme
+from .images import ImageLoader
 from .. import mpris
 
 _TICK_MS = 200
 _HIDE_AFTER_MS = 2500
 _HUD_MS = 500
-_TOP_HEIGHT = 60
-_BOTTOM_HEIGHT = 104
+_TOP_HEIGHT = 46
+_BOTTOM_HEIGHT = 82
+_OVERLAY_GAP = 18
+_OVERLAY_WIDTH = 1320
 _SKIP_MARGIN = 28  # from the right edge, at the 720 p reference size
 _SKIP_GAP = 14  # above the control bar
 _INTRO_LEAD = 0.5  # the button appears this long before the detected intro starts
@@ -90,19 +93,74 @@ class VideoSurface(QFrame):
             self.scrolled.emit(1 if delta > 0 else -1)
 
 
+class _TimelineTip(QWidget):
+    _PICTURE = QSize(176, 99)
+
+    def __init__(self, images: ImageLoader, parent: QWidget) -> None:
+        super().__init__(parent, Qt.WindowType.ToolTip | Qt.WindowType.WindowDoesNotAcceptFocus)
+        self._images = images
+        self._path = ""
+        self._pending = ""
+        self._time = ""
+        self.setFixedSize(self._PICTURE.width() + 8, self._PICTURE.height() + 28)
+        self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+        self._load_delay = QTimer(self, singleShot=True, interval=65)
+        self._load_delay.timeout.connect(self._show_pending)
+
+    def present(self, path: str, time: float, anchor: QPoint) -> None:
+        if path != self._pending:
+            self._pending = path
+            self._path = ""
+            self._load_delay.start()
+        self._time = format_clock(time)
+        screen = QApplication.screenAt(anchor) or self.screen()
+        bounds = screen.availableGeometry()
+        x = max(bounds.left(), min(anchor.x() - self.width() // 2, bounds.right() - self.width() + 1))
+        self.move(x, max(bounds.top(), anchor.y() - self.height() - 8))
+        self.show()
+        self.update()
+
+    def _show_pending(self) -> None:
+        self._path = self._pending
+        self.update()
+
+    def hideEvent(self, event) -> None:
+        self._load_delay.stop()
+        self._pending = self._path = ""
+        super().hideEvent(event)
+
+    def paintEvent(self, _event) -> None:
+        painter = QPainter(self)
+        painter.fillRect(self.rect(), QColor(theme.SURFACE_RAISED))
+        rect = QRect(QPoint(4, 4), self._PICTURE)
+        picture = self._images.get(self._path, self._PICTURE, self.devicePixelRatioF(), self)
+        if picture is not None:
+            painter.drawPixmap(rect, picture)
+        painter.setFont(theme.ui_font(12))
+        painter.setPen(QColor(theme.TEXT))
+        painter.drawText(0, rect.bottom(), self.width(), self.height() - rect.bottom(),
+                         Qt.AlignmentFlag.AlignCenter, self._time)
+        painter.end()
+
+
 class Slider(QWidget):
     """A thin horizontal slider: click anywhere to jump, drag to scrub."""
 
     moved = pyqtSignal(float)  # value while the handle is being dragged
     released = pyqtSignal(float)  # value when the mouse button is let go
 
-    def __init__(self, colour: str, time_tooltip: bool = False, parent: QWidget | None = None) -> None:
+    def __init__(self, colour: str, time_tooltip: bool = False, parent: QWidget | None = None,
+                 *, images: ImageLoader | None = None) -> None:
         super().__init__(parent)
         self._colour = QColor(colour)
         self._time_tooltip = time_tooltip
         self._maximum = 1.0
         self._value = 0.0
         self._dragging = False
+        self._preview = _TimelineTip(images, self) if images is not None else None
+        self._timeline: list[TimelineFrame] = []
+        self._timeline_times: list[float] = []
         self.setFixedHeight(22)
         self.setMouseTracking(True)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -132,6 +190,12 @@ class Slider(QWidget):
     def is_dragging(self) -> bool:
         return self._dragging
 
+    def set_timeline(self, frames: list[TimelineFrame]) -> None:
+        self._timeline = frames
+        self._timeline_times = [frame.time for frame in frames]
+        if self._preview is not None:
+            self._preview.hide()
+
     def _value_at(self, x: float) -> float:
         margin = 8.0
         span = max(1.0, self.width() - 2 * margin)
@@ -151,9 +215,15 @@ class Slider(QWidget):
             self.moved.emit(self._value)
             self.update()
         if self._time_tooltip:
-            QToolTip.showText(
-                self.mapToGlobal(QPoint(round(x) - 18, -34)), format_clock(self._value_at(x)), self
-            )
+            position = self._value_at(x)
+            index = bisect_right(self._timeline_times, position) - 1
+            if self._preview is not None and index >= 0 and position - self._timeline_times[index] <= 6.0:
+                QToolTip.hideText()
+                self._preview.present(self._timeline[index].path, position, self.mapToGlobal(QPoint(round(x), 0)))
+            else:
+                if self._preview is not None:
+                    self._preview.hide()
+                QToolTip.showText(self.mapToGlobal(QPoint(round(x) - 18, -34)), format_clock(position), self)
 
     def mouseReleaseEvent(self, event) -> None:
         if event.button() == Qt.MouseButton.LeftButton and self._dragging:
@@ -165,13 +235,24 @@ class Slider(QWidget):
         self.update()
 
     def leaveEvent(self, event) -> None:
+        if self._preview is not None:
+            self._preview.hide()
+        if self._time_tooltip:
+            QToolTip.hideText()
         self.update()
+
+    def hideEvent(self, event) -> None:
+        if self._preview is not None:
+            self._preview.hide()
+        if self._time_tooltip:
+            QToolTip.hideText()
+        super().hideEvent(event)
 
     def paintEvent(self, _event) -> None:
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
         active = self.underMouse() or self._dragging
-        thickness = 6.0 if active else 4.0
+        thickness = 3.0 if active else 2.0
         margin = 8.0
         span = self.width() - 2 * margin
         y = (self.height() - thickness) / 2
@@ -182,7 +263,7 @@ class Slider(QWidget):
         painter.setBrush(self._colour)
         painter.drawRoundedRect(QRectF(margin, y, filled, thickness), thickness / 2, thickness / 2)
         if active:
-            painter.drawEllipse(QPointF(margin + filled, self.height() / 2), 7.0, 7.0)
+            painter.drawEllipse(QPointF(margin + filled, self.height() / 2), 4.5, 4.5)
         painter.end()
 
 
@@ -192,9 +273,10 @@ def _tool(icon_name: str, tip: str, size: int = 28) -> QToolButton:
     button.setIcon(icons.icon(icon_name))
     button.setIconSize(QSize(size, size))
     button.setToolTip(tip)
+    button.setAccessibleName(tip.split(" (", 1)[0])
     button.setCursor(Qt.CursorShape.PointingHandCursor)
     button.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-    button.setFixedSize(44, 44)
+    button.setFixedSize(40, 38)
     return button
 
 
@@ -202,10 +284,29 @@ class PlayerPage(QWidget):
     """Full-window player. ``closed`` fires when the viewer leaves it."""
 
     closed = pyqtSignal()
+    saveMomentRequested = pyqtSignal(int, float)
+    viewingFinished = pyqtSignal(int, float, float)
 
-    def __init__(self, library: Library, parent: QWidget | None = None) -> None:
+    def __init__(self, library: Library, parent: QWidget | None = None, *, images: ImageLoader | None = None,
+                 timeline: Callable[[int], list[TimelineFrame]] | None = None,
+                 generated_subtitle: Callable[[int], ExternalSubtitle | None] | None = None,
+                 chapters: Callable[[Media], tuple[list[tuple[str, float]], list[tuple[str, float]]]] | None = None,
+                 audio_gain: Callable[[int], float] | None = None,
+                 skip_ranges: Callable[[Media], tuple] | None = None) -> None:
         super().__init__(parent)
         self._library = library
+        self._timeline = timeline
+        self._generated_subtitle = generated_subtitle
+        self._chapters = chapters
+        self._audio_gain = audio_gain
+        self._skip_ranges = skip_ranges
+        self._normalization = 1.0
+        self._progress_floor = 0.0
+        self._replay_until: float | None = None
+        self._replay_subtitle: int | None = None
+        self._session_started = 0.0
+        self._session_seconds = 0.0
+        self._session_last_position: float | None = None
         self._vlc = None  # libvlc instance, created on first use
         self._player = None
         self._media: Media | None = None
@@ -234,7 +335,12 @@ class PlayerPage(QWidget):
         self.surface.scrolled.connect(lambda direction: self.change_volume(5 * direction))
 
         self._build_top_bar()
-        self._build_bottom_bar()
+        self._build_bottom_bar(images)
+        self._chrome_level = 0.0
+        self._chrome = QVariantAnimation(self)
+        self._chrome.setEasingCurve(QEasingCurve.Type.OutCubic)
+        self._chrome.valueChanged.connect(self._set_chrome_level)
+        self._chrome.finished.connect(self._chrome_settled)
         self._skip_intro = SkipIntroControl(self, theme)
         self._skip_intro.activated.connect(self.skip_intro)
         self._hud = QLabel(self)
@@ -275,22 +381,23 @@ class PlayerPage(QWidget):
         back.clicked.connect(self.close_player)
         self._title = QLabel()
         self._title.setObjectName("playerTitle")
+        self._title.setTextFormat(Qt.TextFormat.PlainText)
         self._title.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)  # may be clipped
         self._note = QLabel()
         self._note.setObjectName("playerNote")
         layout = QHBoxLayout(self.top_bar)
-        layout.setContentsMargins(14, 0, 24, 0)
+        layout.setContentsMargins(8, 0, 14, 0)
         layout.setSpacing(10)
         layout.addWidget(back)
         layout.addWidget(self._title, 1)
         layout.addWidget(self._note)
 
-    def _build_bottom_bar(self) -> None:
+    def _build_bottom_bar(self, images: ImageLoader | None) -> None:
         self.controls = QWidget(self)
         self.controls.setObjectName("playerBar")
         self.controls.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
 
-        self._seek = Slider(theme.ACCENT, time_tooltip=True)
+        self._seek = Slider(theme.ACCENT, time_tooltip=True, images=images)
         self._seek.moved.connect(self._on_scrub)
         self._seek.released.connect(self._on_seek_released)
         self._last_scrub = 0.0
@@ -326,13 +433,15 @@ class PlayerPage(QWidget):
         self._next_button.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
         self._next_button.setCursor(Qt.CursorShape.PointingHandCursor)
         self._next_button.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        self._next_button.setFixedHeight(44)
+        self._next_button.setFixedHeight(38)
         self._next_button.clicked.connect(self.play_next)
 
         self._subtitle_button = _tool("subtitles", "Subtitles (S)", 26)
         self._subtitle_button.clicked.connect(self._show_subtitle_menu)
         self._audio_button = _tool("audio", "Audio track (A)", 26)
         self._audio_button.clicked.connect(self._show_audio_menu)
+        self._playback_actions = _tool("more", "Playback actions (C)", 22)
+        self._playback_actions.clicked.connect(self._show_playback_menu)
         self._fullscreen_button = _tool("fullscreen", "Fullscreen (F)", 26)
         self._fullscreen_button.clicked.connect(self.toggle_fullscreen)
 
@@ -349,11 +458,11 @@ class PlayerPage(QWidget):
         row.addStretch(1)
         row.addWidget(self._next_button)
         row.addSpacing(8)
-        for widget in (self._subtitle_button, self._audio_button, self._fullscreen_button):
+        for widget in (self._subtitle_button, self._audio_button, self._playback_actions, self._fullscreen_button):
             row.addWidget(widget)
 
         layout = QVBoxLayout(self.controls)
-        layout.setContentsMargins(14, 8, 14, 8)
+        layout.setContentsMargins(12, 5, 12, 7)
         layout.setSpacing(2)
         layout.addWidget(self._seek)
         layout.addLayout(row)
@@ -362,13 +471,52 @@ class PlayerPage(QWidget):
         super().resizeEvent(event)
         width, height = self.width(), self.height()
         self.surface.setGeometry(0, 0, width, height)
-        self.top_bar.setGeometry(0, 0, width, _TOP_HEIGHT)
-        self.controls.setGeometry(0, height - _BOTTOM_HEIGHT, width, _BOTTOM_HEIGHT)
+        self._position_chrome()
         self._place_skip_intro()
         self.top_bar.raise_()
         self.controls.raise_()
         self._skip_intro.raise_()
         self._hud.raise_()
+
+    def _position_chrome(self) -> None:
+        width = max(1, min(_OVERLAY_WIDTH, self.width() - 2 * _OVERLAY_GAP))
+        left = (self.width() - width) // 2
+        top_width = min(width, 640)
+        top = round(-_TOP_HEIGHT + self._chrome_level * (_TOP_HEIGHT + _OVERLAY_GAP))
+        bottom = round(self.height() - self._chrome_level * (_BOTTOM_HEIGHT + _OVERLAY_GAP))
+        self.top_bar.setGeometry(left, top, top_width, _TOP_HEIGHT)
+        self.controls.setGeometry(left, bottom, width, _BOTTOM_HEIGHT)
+
+    def _set_chrome_level(self, value) -> None:
+        self._chrome_level = float(value)
+        self._position_chrome()
+
+    def _chrome_settled(self) -> None:
+        if self._chrome_level == 0:
+            self.top_bar.hide()
+            self.controls.hide()
+
+    def _show_chrome(self, visible: bool, *, animate: bool = True) -> None:
+        target = float(visible)
+        if self._chrome.state() == QVariantAnimation.State.Running and self._chrome.endValue() == target:
+            if animate:
+                return
+        self._chrome.stop()
+        if visible:
+            self.top_bar.show()
+            self.controls.show()
+            self.top_bar.raise_()
+            self.controls.raise_()
+            self._skip_intro.raise_()
+            self._hud.raise_()
+        if not animate or theme.reduced_motion() or target == self._chrome_level:
+            self._set_chrome_level(target)
+            self._chrome_settled()
+            return
+        self._chrome.setStartValue(self._chrome_level)
+        self._chrome.setEndValue(target)
+        self._chrome.setDuration(theme.ms("standard" if visible else "quick"))
+        self._chrome.start()
 
     # ----------------------------------------------------------------- VLC
 
@@ -426,6 +574,11 @@ class PlayerPage(QWidget):
         if start_at is not None:  # a chosen moment (Somnium): kept clear of the very end
             limit = media.total_duration - 2.0 if media.total_duration > 4.0 else start_at
             start = max(0.0, min(float(start_at), limit))
+        elif not from_start:
+            rewind = playback.seconds_setting(self._library, playback.RESUME_REWIND, 0)
+            adjusted = playback.resume_at(start, media.last_watched, time.time(), rewind)
+            self._progress_floor = start if adjusted < start else 0.0
+            start = adjusted
         item = self._vlc.media_new_path(media.path)
         if start > 0:
             item.add_option(f":start-time={start:.3f}")
@@ -435,14 +588,20 @@ class PlayerPage(QWidget):
             item.add_option(":avcodec-hw=none")
 
         self._media = media
+        self._session_started = time.time()
+        self._session_seconds = 0.0
+        self._session_last_position = None
         self._next = self._library.next_episode(media)
         self._intro = self._library.intro_for(media)
         self._skip_intro.reset()
         self._externals = find_external_subtitles(media.path)
+        if self._generated_subtitle is not None and (generated := self._generated_subtitle(media.id)) is not None:
+            self._externals.append(generated)
         self._external_ids, self._embedded_spu, self._pending_external = {}, set(), None
         self._expected_start = start
         self._position_valid = False
         self._tracks_applied = False
+        self._normalization = 1.0
         self._playing_ticks = 0
         self._ended = False
         self._has_history = media.last_watched is not None
@@ -463,6 +622,8 @@ class PlayerPage(QWidget):
             self._next_button.setToolTip(f"{self._next.episode_code} · {self._next.title} (N)")
         self._seek.set_maximum(media.total_duration or 1.0)
         self._seek.set_value(start)
+        if self._timeline is not None:
+            self._seek.set_timeline(self._timeline(media.id))
         self._update_time_label(start, media.total_duration)
         if start_at is not None:
             self._flash(f"Playing from {format_clock(start)}" if start > 0 else "")
@@ -474,8 +635,7 @@ class PlayerPage(QWidget):
         self.setFocus()
         self._enter_fullscreen()
         self._hider.stop()
-        self.top_bar.hide()
-        self.controls.hide()
+        self._show_chrome(False, animate=False)
         self.surface.setCursor(Qt.CursorShape.BlankCursor)
         return True
 
@@ -483,13 +643,20 @@ class PlayerPage(QWidget):
         """Persist progress and stop whatever is playing."""
         self._tick.stop()
         self._saver.stop()
+        self._hider.stop()
+        self._show_chrome(False, animate=False)
+        self._restore_replay()
         if self._media is not None and not self._ended:
             self._save_progress()
+        if self._media is not None and self._session_seconds >= 30:
+            self.viewingFinished.emit(self._media.id, self._session_started, self._session_seconds)
         if self._player is not None:
             self._player.stop()
         self.surface.setUpdatesEnabled(True)
         self._media = None
+        self._progress_floor = 0.0
         self._intro = None
+        self._seek.set_timeline([])
         self._skip_intro.reset()
 
     def close_player(self) -> None:
@@ -529,7 +696,9 @@ class PlayerPage(QWidget):
             return
         position = self._position()
         if position >= 0:
-            self._library.save_progress(self._media.id, position, self._duration())
+            self._library.save_progress(self._media.id, max(position, self._progress_floor), self._duration())
+            if position >= self._progress_floor:
+                self._progress_floor = 0.0
 
     def _on_tick(self) -> None:
         if self._media is None or self._player is None:
@@ -546,7 +715,10 @@ class PlayerPage(QWidget):
             return
 
         position, duration = self._position(), self._duration()
+        previous, self._session_last_position = self._session_last_position, position if position >= 0 else None
         if state == vlc.State.Playing:
+            if previous is not None and 0 < position - previous <= 1.0:
+                self._session_seconds += position - previous
             self._playing_ticks += 1
             if self._playing_ticks == 1:
                 self._apply_volume()
@@ -559,6 +731,8 @@ class PlayerPage(QWidget):
         if not self._tracks_applied and self._playing_ticks >= 2:
             self._apply_initial_tracks()
         self._adopt_new_subtitle_track()
+        if self._replay_until is not None and position >= self._replay_until and self._pending_external is None:
+            self._restore_replay()
 
         if position >= 0 and self._position_valid:
             self._seek.set_maximum(duration or 1.0)
@@ -575,7 +749,7 @@ class PlayerPage(QWidget):
         control = self._skip_intro
         control.move(
             self.width() - control.width() - round(_SKIP_MARGIN * scale),
-            self.height() - _BOTTOM_HEIGHT - round(_SKIP_GAP * scale) - control.pill_height(),
+            self.height() - _BOTTOM_HEIGHT - _OVERLAY_GAP - round(_SKIP_GAP * scale) - control.pill_height(),
         )
 
     def refresh_intro(self, media_id: int) -> None:
@@ -699,11 +873,15 @@ class PlayerPage(QWidget):
         self.seek(position + seconds)
         self._show_hud(f"{seconds:+.0f}s")
 
-    def seek(self, position: float) -> None:
+    def seek(self, position: float, *, replay: bool = False) -> None:
+        if not replay:
+            self._restore_replay()
+            self._progress_floor = 0.0
         duration = self._duration()
         if duration > 0:
             position = min(position, duration - 1.0)  # never seek onto the very end
         position = max(0.0, position)
+        self._session_last_position = None
         self._player.set_time(int(position * 1000))
         self._position_valid = True  # the viewer chose this spot
         self._expected_start = position
@@ -720,7 +898,10 @@ class PlayerPage(QWidget):
         self._update_time_label(value, self._duration())
         now = time.monotonic()
         if self._media is not None and now - self._last_scrub >= 0.2:
+            self._restore_replay()
+            self._progress_floor = 0.0
             self._last_scrub = now
+            self._session_last_position = None
             self._player.set_time(int(value * 1000))
             self._position_valid = True
         self._wake()
@@ -736,10 +917,95 @@ class PlayerPage(QWidget):
         if upcoming is not None:
             self.play(upcoming)
 
+    def replay_dialogue(self) -> None:
+        if self._media is None or (position := self._position()) <= 0:
+            return
+        if self._replay_until is None:
+            self._replay_until = position
+            player = self._player
+            current = player.video_get_spu()
+            if current < 0 and self._tracks_applied and self._pending_external is None:
+                preferred = self._library.setting("preferred_subtitle")
+                tracks = [(t, name) for t, name in self._descriptions(player.video_get_spu_description)
+                          if "forced" not in name.lower()]
+                subtitle = next((s for s in self._externals if s.label == preferred), None)
+                if subtitle is None and self._externals and not tracks:
+                    subtitle = self._externals[0]
+                if subtitle is not None:
+                    self._replay_subtitle = current
+                    self._load_external(subtitle.path)
+                elif tracks:
+                    self._replay_subtitle = current
+                    selected = next((t for t, name in tracks if preferred == name), tracks[0][0])
+                    player.video_set_spu(selected)
+        seconds = playback.seconds_setting(self._library, playback.DIALOGUE_REPLAY, 8, 2)
+        self._progress_floor = max(self._progress_floor, self._replay_until)
+        self.seek(position - seconds, replay=True)
+        self._flash("Replaying dialogue")
+
+    def _restore_replay(self) -> None:
+        self._replay_until = None
+        if self._replay_subtitle is not None:
+            self._pending_external = None
+            if self._player is not None:
+                self._player.video_set_spu(self._replay_subtitle)
+            self._replay_subtitle = None
+
+    def _save_favourite(self) -> None:
+        if self._media is not None and (position := self._position()) >= 0:
+            self.saveMomentRequested.emit(self._media.id, position)
+
+    def _show_playback_menu(self) -> None:
+        media = self._media
+        if media is None:
+            return
+        menu = QMenu(self)
+        menu.addAction("Replay Dialogue (R)").triggered.connect(self.replay_dialogue)
+        menu.addAction("Save Favourite Moment (Ctrl+M)").triggered.connect(self._save_favourite)
+        when = self._position()
+        recap, credits = self._skip_ranges(media) if self._skip_ranges is not None else (None, [])
+        if recap and recap[0] <= when < recap[1] - 0.5:
+            menu.addAction("Skip Recap").triggered.connect(lambda: self.seek(recap[1]))
+        for start, after in credits:
+            if when >= start and (after is None or when < after - 0.5):
+                if after is None:
+                    menu.addAction("Skip Credits and Close Player").triggered.connect(self.close_player)
+                else:
+                    menu.addAction("Skip Credits").triggered.connect(lambda _=False, time=after: self.seek(time))
+                break
+        if media.is_episode and self._skip_ranges is not None and when >= 0:
+            corrections = menu.addMenu("Recap Markers")
+            corrections.addAction("Set Start Here").triggered.connect(
+                lambda: self._library.set_setting(f"somnium.recap_start.{media.id}", when))
+            corrections.addAction("Set End Here").triggered.connect(lambda: self._save_recap_range(media.id, when))
+            corrections.addAction("Clear Manual Markers").triggered.connect(lambda: self._clear_recap_range(media.id))
+        original, generated = self._chapters(media) if self._chapters is not None else ([], [])
+        for label, entries in (("Original Chapters", original), ("Generated Chapters", generated)):
+            if entries:
+                chapters = menu.addMenu(label)
+                for title, when in entries:
+                    chapters.addAction(f"{format_clock(when)} · {title}").triggered.connect(
+                        lambda _=False, start=when: self.seek(start))
+        self._popup(menu, self._playback_actions)
+
+    def _save_recap_range(self, media_id: int, end: float) -> None:
+        try:
+            start = float(self._library.setting(f"somnium.recap_start.{media_id}", ""))
+        except (TypeError, ValueError):
+            self._flash("Set the recap start before its end")
+            return
+        if 0 <= start < end:
+            self._library.set_setting(f"somnium.recap.{media_id}", json.dumps([start, end]))
+            self._flash("Recap markers saved")
+
+    def _clear_recap_range(self, media_id: int) -> None:
+        self._library.set_setting(f"somnium.recap.{media_id}", "")
+        self._library.set_setting(f"somnium.recap_start.{media_id}", "")
+
     # volume
 
     def _apply_volume(self) -> None:
-        self._player.audio_set_volume(self._volume)
+        self._player.audio_set_volume(min(125, round(self._volume * self._normalization)))
         self._player.audio_set_mute(self._muted)
         self._refresh_volume_ui()
 
@@ -831,6 +1097,8 @@ class PlayerPage(QWidget):
                 if name == preferred_audio:
                     player.audio_set_track(track_id)
                     break
+        self._refresh_audio_gain(player.audio_get_track())
+        self._apply_speech_eq()
 
         external = {s.path: s for s in self._externals}
         if self._has_history and media.subtitle_file in external:
@@ -861,6 +1129,11 @@ class PlayerPage(QWidget):
             name = dict(subtitles).get(current, "")
             if current >= 0 and "forced" not in name.lower():
                 player.video_set_spu(-1)
+        delay = library.setting(f"subtitle_offset.{media.id}")
+        try:
+            player.video_set_spu_delay(int(delay or 0))
+        except (AttributeError, ValueError):
+            pass
 
     def _load_external(self, path: str) -> None:
         known = self._external_ids.get(path)
@@ -925,9 +1198,23 @@ class PlayerPage(QWidget):
                 loaded = self._external_ids.get(subtitle.path)
                 checked = (loaded is not None and loaded == current) or self._pending_external == subtitle.path
                 add(subtitle.label, checked, lambda _=False, s=subtitle: self._choose_external(s))
+        menu.addSeparator()
+        menu.addAction("Subtitle Delay…").triggered.connect(self._choose_subtitle_delay)
         self._popup(menu, self._subtitle_button)
 
+    def _choose_subtitle_delay(self) -> None:
+        if self._media is None:
+            return
+        player = self._player
+        delay, ok = QInputDialog.getDouble(self, "Subtitle Delay", "Delay in seconds (negative shows subtitles earlier)",
+                                           player.video_get_spu_delay() / 1_000_000, -30.0, 30.0, 2)
+        if ok:
+            microseconds = round(delay * 1_000_000)
+            if player.video_set_spu_delay(microseconds) == 0:
+                self._library.set_setting(f"subtitle_offset.{self._media.id}", str(microseconds))
+
     def _subtitles_off(self) -> None:
+        self._restore_replay()
         self._pending_external = None
         self._player.video_set_spu(-1)
         self._library.set_flag("subtitles_enabled", False)
@@ -935,6 +1222,7 @@ class PlayerPage(QWidget):
         self._flash("Subtitles off")
 
     def _choose_embedded(self, track_id: int, name: str) -> None:
+        self._restore_replay()
         self._pending_external = None
         self._player.video_set_spu(track_id)
         self._library.set_flag("subtitles_enabled", True)
@@ -943,6 +1231,7 @@ class PlayerPage(QWidget):
         self._flash(f"Subtitles: {name}")
 
     def _choose_external(self, subtitle: ExternalSubtitle) -> None:
+        self._restore_replay()
         self._load_external(subtitle.path)
         self._library.set_flag("subtitles_enabled", True)
         self._library.set_setting("preferred_subtitle", subtitle.label)
@@ -965,15 +1254,59 @@ class PlayerPage(QWidget):
             action.triggered.connect(lambda _=False, t=track_id, n=name: self._choose_audio(t, n))
             group.addAction(action)
             menu.addAction(action)
+        menu.addSeparator()
+        normalize = menu.addAction("Normalize Loudness")
+        normalize.setCheckable(True)
+        normalize.setChecked(self._library.flag(playback.NORMALIZE, False))
+        normalize.toggled.connect(self._toggle_normalization)
+        speech = menu.addAction("Dialogue Enhancement")
+        speech.setCheckable(True)
+        speech.setToolTip("Boost speech frequencies in the current mix.")
+        speech.setChecked(self._library.flag(playback.SPEECH_EQ, False))
+        speech.toggled.connect(self._toggle_speech_eq)
+        menu.setToolTipsVisible(True)
         self._popup(menu, self._audio_button)
 
     def _choose_audio(self, track_id: int, name: str) -> None:
         self._player.audio_set_track(track_id)
+        self._refresh_audio_gain(track_id)
         self._library.set_setting("preferred_audio", name)
         media = self._library.media(self._media.id)
         if media is not None:
             self._library.save_tracks(media.id, track_id, media.subtitle_track, media.subtitle_file)
         self._flash(f"Audio: {name}")
+
+    def _toggle_normalization(self, on: bool) -> None:
+        self._library.set_flag(playback.NORMALIZE, on)
+        self._refresh_audio_gain(self._player.audio_get_track())
+
+    def _refresh_audio_gain(self, track_id: int) -> None:
+        self._normalization = 1.0
+        if self._media is not None and self._audio_gain is not None and self._library.flag(playback.NORMALIZE, False):
+            tracks = self._descriptions(self._player.audio_get_track_description)
+            if tracks and track_id == tracks[0][0]:
+                self._normalization = self._audio_gain(self._media.id)
+        self._apply_volume()
+
+    def _toggle_speech_eq(self, on: bool) -> None:
+        self._library.set_flag(playback.SPEECH_EQ, on)
+        self._apply_speech_eq()
+
+    def _apply_speech_eq(self) -> None:
+        if not hasattr(self._player, "set_equalizer"):
+            return
+        if not self._library.flag(playback.SPEECH_EQ, False):
+            self._player.set_equalizer(None)
+            return
+        equalizer = self._vlc_module.AudioEqualizer()
+        if equalizer is not None:
+            try:
+                equalizer.set_preamp(-3.0)
+                for band, gain in ((0, -4.0), (1, -2.0), (4, 2.0), (5, 3.0), (6, 1.0)):
+                    equalizer.set_amp_at_index(gain, band)
+                self._player.set_equalizer(equalizer)
+            finally:
+                equalizer.release()
 
     # ------------------------------------------------- auto-hiding controls
 
@@ -995,11 +1328,9 @@ class PlayerPage(QWidget):
 
     def _wake(self) -> None:
         """Mouse or keyboard activity: show the bars and restart the hide countdown."""
-        if not self.top_bar.isVisible():
-            self.top_bar.show()
-            self.controls.show()
-            self.top_bar.raise_()
-            self.controls.raise_()
+        if self._media is None:
+            return
+        self._show_chrome(True)
         self.surface.setCursor(Qt.CursorShape.ArrowCursor)
         self._hider.start()
 
@@ -1018,8 +1349,7 @@ class PlayerPage(QWidget):
         if busy:
             self._hider.start()
             return
-        self.top_bar.hide()
-        self.controls.hide()
+        self._show_chrome(False)
         self.surface.setCursor(Qt.CursorShape.BlankCursor)
 
     # ------------------------------------------------------------- keyboard
@@ -1048,6 +1378,8 @@ class PlayerPage(QWidget):
                 self.close_player()
         elif key == Qt.Key.Key_Backspace:
             self.close_player()
+        elif key == Qt.Key.Key_M and event.modifiers() & Qt.KeyboardModifier.ControlModifier:
+            self._save_favourite()
         elif key == Qt.Key.Key_M:
             self.toggle_mute()
         elif key in (Qt.Key.Key_Return, Qt.Key.Key_Enter) and self._skip_intro.is_presented:
@@ -1058,6 +1390,10 @@ class PlayerPage(QWidget):
             self._show_subtitle_menu()
         elif key == Qt.Key.Key_A:
             self._show_audio_menu()
+        elif key == Qt.Key.Key_R:
+            self.replay_dialogue()
+        elif key == Qt.Key.Key_C:
+            self._show_playback_menu()
         elif key == Qt.Key.Key_Home:
             self.restart()
         else:

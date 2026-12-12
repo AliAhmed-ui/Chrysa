@@ -2,7 +2,7 @@
 
 The checkout is the source of truth: it is looked up (``CHRYSA_YTDLP_DIR``, then a ``yt-dlp`` folder next to the
 Chrysa folder), put first on ``sys.path`` and imported, and the import is refused if ``yt_dlp`` resolves to anywhere
-else (a pip install, a conda copy). Nothing is fetched from the network and no ``yt-dlp`` executable is run.
+else (a pip install, a conda copy). Nothing here touches the network (updates are :func:`chrysa.updater.update_ytdlp`) and no ``yt-dlp`` executable is run.
 
 yt-dlp's core needs only the standard library. What it finds in Chrysa's environment is used when present:
 ``certifi``/``requests`` (already installed for subliminal) and ``curl_cffi`` (browser impersonation).
@@ -25,12 +25,17 @@ class EngineUnavailable(RuntimeError):
     """The local yt-dlp checkout is missing or could not be imported."""
 
 
+def default_dir() -> Path:
+    """Where run.sh (and the in-app updater) put yt-dlp: a ``yt-dlp`` folder next to the Chrysa folder."""
+    return Path(__file__).resolve().parent.parent.parent / "yt-dlp"
+
+
 def checkout_dir() -> Path | None:
     """The yt-dlp checkout to use: ``$CHRYSA_YTDLP_DIR``, else ``<Chrysa folder>/../yt-dlp``."""
     candidates = []
     if os.environ.get(ENV_VAR):
         candidates.append(Path(os.environ[ENV_VAR]).expanduser())
-    candidates.append(Path(__file__).resolve().parent.parent.parent / "yt-dlp")
+    candidates.append(default_dir())
     return next((p.resolve() for p in candidates if (p / "yt_dlp" / "__init__.py").is_file()), None)
 
 

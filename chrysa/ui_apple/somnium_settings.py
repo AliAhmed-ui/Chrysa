@@ -13,13 +13,19 @@ from PyQt6.QtWidgets import (
     QListWidgetItem,
     QMessageBox,
     QPushButton,
+    QScrollArea,
+    QSpinBox,
+    QTabWidget,
     QVBoxLayout,
     QWidget,
 )
 
 from ..models import plural
-from ..somnium import MODE_LABELS, MODES, native
+from ..somnium import MODE_LABELS, MODES, clip, native, previews, transcription
+from ..somnium.playback import DIALOGUE_REPLAY, RESUME_REWIND, seconds_setting
 from ..somnium.store import STATES
+from .signature import Rule, heading
+from .somnium_service import RESOURCE_SETTINGS
 from .toggle import ToggleSwitch
 
 MODE_HELP = {
@@ -53,19 +59,19 @@ class SomniumSettingsDialog(QDialog):
         self._service = service
         self.setWindowTitle("Somnium Settings")
         self.setModal(True)
+        self.setProperty("atelier", True)
         self.resize(720, 640)
 
-        title = QLabel("Somnium")
-        title.setObjectName("dialogTitle")
-        intro = QLabel("Somnium studies the videos in your library on this computer: frames, and over time much "
-                       "more. Nothing is uploaded, and turning it off never affects Chrysa or Veil.")
-        intro.setObjectName("hint")
+        title = heading("Analysis settings", "dialogTitle")
+        intro = heading("Configure local analysis, playback preferences and model packs.", "hint")
         intro.setWordWrap(True)
 
         self.enabled = ToggleSwitch()
+        self.enabled.setAccessibleName("Enable Somnium")
         self.enabled.setChecked(service.enabled)
         self.enabled.toggled.connect(self._toggle_enabled)
         self.mode = QComboBox()
+        self.mode.setAccessibleName("Background analysis mode")
         for key in MODES:
             self.mode.addItem(MODE_LABELS[key], key)
         self.mode.setCurrentIndex(MODES.index(service.mode))
@@ -74,6 +80,7 @@ class SomniumSettingsDialog(QDialog):
         self.mode_help.setObjectName("hint")
         self.mode_help.setWordWrap(True)
         self.spoilers = ToggleSwitch()
+        self.spoilers.setAccessibleName("Spoiler protection")
         self.spoilers.setChecked(service.spoiler_protection)
         self.spoilers.toggled.connect(service.set_spoiler_protection)
 
@@ -93,6 +100,65 @@ class SomniumSettingsDialog(QDialog):
         spoiler_hint.setWordWrap(True)
         spoiler_row.addWidget(spoiler_hint, 1)
         grid.addLayout(spoiler_row, 3, 1)
+        for row, label, key, minimum, default in (
+            (4, "Resume rewind", RESUME_REWIND, 0, 0),
+            (5, "Dialogue replay", DIALOGUE_REPLAY, 2, 8),
+            (6, "Preview duration", previews.DURATION, 6, 12),
+        ):
+            amount = QSpinBox()
+            amount.setAccessibleName(label)
+            amount.setRange(minimum, 30)
+            amount.setSuffix(" s")
+            if minimum == 0:
+                amount.setSpecialValueText("Off")
+            amount.setValue(seconds_setting(service.library, key, default, minimum))
+            amount.valueChanged.connect(lambda value, name=key: service.library.set_setting(name, value))
+            grid.addWidget(self._label(label), row, 0)
+            grid.addWidget(amount, row, 1, Qt.AlignmentFlag.AlignLeft)
+        preview_toggle = ToggleSwitch()
+        preview_toggle.setAccessibleName("Local previews")
+        preview_toggle.setChecked(service.library.flag(previews.ENABLED, True))
+        preview_toggle.toggled.connect(lambda value: service.library.set_flag(previews.ENABLED, value))
+        grid.addWidget(self._label("Local previews"), 7, 0)
+        grid.addWidget(preview_toggle, 7, 1, Qt.AlignmentFlag.AlignLeft)
+        preview_budget = QSpinBox()
+        preview_budget.setRange(16, 1024)
+        preview_budget.setSuffix(" MiB")
+        try:
+            preview_budget.setValue(int(service.library.setting(previews.BUDGET, "128")))
+        except (TypeError, ValueError):
+            preview_budget.setValue(128)
+        preview_budget.valueChanged.connect(lambda value: service.library.set_setting(previews.BUDGET, value))
+        grid.addWidget(self._label("Preview cache"), 8, 0)
+        grid.addWidget(preview_budget, 8, 1, Qt.AlignmentFlag.AlignLeft)
+        for row, label, key, suffix in (
+            (9, "Analysis cache", "somnium.cache_mib", " MiB"),
+            (10, "Idle threshold", "somnium.idle_minutes", " min"),
+            (11, "CPU usage limit", "somnium.cpu_percent", " %"),
+        ):
+            minimum, maximum, _ = RESOURCE_SETTINGS[key]
+            amount = QSpinBox()
+            amount.setAccessibleName(label)
+            amount.setRange(minimum, maximum)
+            if minimum == 0:
+                amount.setSpecialValueText("Mode default")
+            amount.setSuffix(suffix)
+            amount.setValue(service.resource_value(key))
+            amount.valueChanged.connect(lambda value, name=key: service.set_resource(name, value))
+            grid.addWidget(self._label(label), row, 0)
+            grid.addWidget(amount, row, 1, Qt.AlignmentFlag.AlignLeft)
+        governor = ToggleSwitch()
+        governor.setAccessibleName("Cinema Curator")
+        governor.setChecked(service.library.flag("somnium.curator_enabled", True))
+        governor.toggled.connect(service.set_curator_enabled)
+        clear_preferences = QPushButton("Reset Preferences…")
+        clear_preferences.clicked.connect(self._clear_preferences)
+        preference_row = QHBoxLayout()
+        preference_row.addWidget(governor)
+        preference_row.addWidget(clear_preferences)
+        preference_row.addStretch(1)
+        grid.addWidget(self._label("Cinema Curator"), 12, 0)
+        grid.addLayout(preference_row, 12, 1)
         grid.setColumnStretch(1, 1)
 
         self.status = QLabel()
@@ -127,6 +193,33 @@ class SomniumSettingsDialog(QDialog):
         engine_row.addWidget(self.engine, 1)
         engine_row.addWidget(self.build, 0, Qt.AlignmentFlag.AlignTop)
 
+        self.model = QLabel()
+        self.model.setObjectName("hint")
+        self.model.setWordWrap(True)
+        self.model.setOpenExternalLinks(True)
+        self.model.setTextFormat(Qt.TextFormat.RichText)
+        self.model_status = QLabel()
+        self.model_status.setObjectName("hint")
+        self.model_status.setWordWrap(True)
+        self.model_status.setTextFormat(Qt.TextFormat.PlainText)
+        self.model_status.hide()
+        self.model_button = QPushButton()
+        self.model_button.clicked.connect(lambda: self._model_action("clip"))
+        model_row = QHBoxLayout()
+        model_row.addWidget(self.model, 1)
+        model_row.addWidget(self.model_button, 0, Qt.AlignmentFlag.AlignTop)
+        self.whisper_model = QLabel()
+        self.whisper_model.setObjectName("hint")
+        self.whisper_model.setWordWrap(True)
+        self.whisper_model.setOpenExternalLinks(True)
+        self.whisper_model.setTextFormat(Qt.TextFormat.RichText)
+        self.whisper_button = QPushButton()
+        self.whisper_button.clicked.connect(lambda: self._model_action("whisper"))
+        whisper_row = QHBoxLayout()
+        whisper_row.addWidget(self.whisper_model, 1)
+        whisper_row.addWidget(self.whisper_button, 0, Qt.AlignmentFlag.AlignTop)
+        self._show_model()
+
         done = QPushButton("Done")
         done.setObjectName("primary")
         done.setDefault(True)
@@ -135,35 +228,61 @@ class SomniumSettingsDialog(QDialog):
         bottom.addStretch(1)
         bottom.addWidget(done)
 
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(24, 22, 24, 20)
-        layout.setSpacing(10)
-        layout.addWidget(title)
-        layout.addWidget(intro)
-        layout.addSpacing(8)
-        layout.addLayout(grid)
-        layout.addSpacing(10)
-        layout.addWidget(self._group("Analysis Queue"))
-        layout.addWidget(self.status)
-        layout.addWidget(self.queue, 1)
-        layout.addLayout(queue_buttons)
-        layout.addSpacing(8)
-        layout.addWidget(self._group("Storage"))
-        layout.addLayout(storage_row)
-        layout.addSpacing(8)
-        layout.addWidget(self._group("Analysis Engine"))
-        layout.addLayout(engine_row)
-        layout.addSpacing(6)
-        layout.addLayout(bottom)
+        tabs = QTabWidget()
+        tabs.setObjectName("settingsTabs")
+        preferences = self._settings_tab(tabs, "Preferences")
+        preferences.addLayout(grid)
+        preferences.addStretch(1)
+
+        queue = self._settings_tab(tabs, "Queue and storage")
+        queue.addWidget(self._group("Analysis queue"))
+        queue.addWidget(self.status)
+        queue.addWidget(self.queue, 1)
+        queue.addLayout(queue_buttons)
+        queue.addWidget(Rule())
+        queue.addWidget(self._group("Storage"))
+        queue.addLayout(storage_row)
+
+        models = self._settings_tab(tabs, "Engine and models")
+        models.addWidget(self._group("Analysis engine"))
+        models.addLayout(engine_row)
+        models.addWidget(Rule())
+        models.addWidget(self._group("Local models"))
+        models.addLayout(model_row)
+        models.addLayout(whisper_row)
+        models.addWidget(self.model_status)
+        models.addStretch(1)
+
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(28, 22, 28, 20)
+        outer.setSpacing(12)
+        outer.addWidget(title)
+        outer.addWidget(intro)
+        outer.addWidget(tabs, 1)
+        outer.addWidget(Rule())
+        outer.addLayout(bottom)
 
         service.statusChanged.connect(self._on_status)
         service.buildFinished.connect(self._on_built)
+        service.modelChanged.connect(self._show_model)
         self._timer = QTimer(self)
         self._timer.setInterval(2000)
         self._timer.timeout.connect(self.refresh)
         self._timer.start()
         self._mode_changed()
         self.refresh()
+
+    @staticmethod
+    def _settings_tab(tabs: QTabWidget, name: str) -> QVBoxLayout:
+        content = QWidget()
+        layout = QVBoxLayout(content)
+        layout.setContentsMargins(2, 18, 14, 12)
+        layout.setSpacing(12)
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setWidget(content)
+        tabs.addTab(scroll, name)
+        return layout
 
     @staticmethod
     def _label(text: str) -> QLabel:
@@ -195,6 +314,45 @@ class SomniumSettingsDialog(QDialog):
         if self.isVisible():
             self.refresh()
 
+    def _show_model(self, message: str = "") -> None:
+        service = self._service
+        for key, label, button, installed, description in (
+            ("clip", self.model, self.model_button, service.clip_installed,
+             f'<a href="{clip.SOURCE}">CLIP ViT-B/32</a> · Quantized ONNX · MIT · CPU<br>'
+             "156 MB of weights plus the CPU runtime. Finds scenes from a written description."),
+            ("whisper", self.whisper_model, self.whisper_button, service.whisper_installed,
+             f'<a href="{transcription.SOURCE}">Whisper base Q5_1</a> · whisper.cpp {transcription.WHISPER_VERSION} · MIT · CPU<br>'
+             "60 MB of weights and 10 MB of source. Generates subtitles for a title on request."),
+        ):
+            installing = service.installing_model == key
+            state = "Installing" if installing else "Installed" if installed else "Available"
+            label.setText(description.replace("<br>", f" · {state}<br>", 1))
+            button.setText("Cancel Install" if installing else "Remove Model" if installed else "Install Model…")
+            button.setEnabled(installing or service.installing_model is None)
+        if message:
+            self.model_status.setText(message)
+            self.model_status.show()
+
+    def _model_action(self, model: str) -> None:
+        service = self._service
+        installed = service.clip_installed if model == "clip" else service.whisper_installed
+        if service.installing_model == model:
+            service.cancel_model_install()
+        elif installed:
+            service.remove_model(model)
+        else:
+            if model == "clip":
+                title = "Install the Scene Search model?"
+                message = ("Download 156 MB of verified CLIP weights from Hugging Face and about 50 MB of "
+                           "CPU runtime packages from PyPI. Scene Search then works offline.")
+            else:
+                title = "Install the transcription model?"
+                message = ("Download 60 MB of verified Whisper weights and 10 MB of whisper.cpp source. "
+                           "Chrysa will build a local CPU binary using your CMake and C++ compiler.")
+            if QMessageBox.question(self, title, message) == QMessageBox.StandardButton.Yes:
+                service.install_model(model)
+        self._show_model()
+
     def _show_status(self, status) -> None:
         counts = status.counts or {}
         parts = [f"{counts.get(state, 0)} {STATE_LABELS[state].lower()}" for state in STATES if counts.get(state)]
@@ -223,10 +381,9 @@ class SomniumSettingsDialog(QDialog):
         self.queue.verticalScrollBar().setValue(scrolled)
         self._update_buttons()
 
-        used = status.cache_bytes or (service.store.cache_bytes() if service.store is not None else 0)
+        used = status.cache_bytes
         budget = service.engine.budget if service.engine is not None else 0
-        self.storage.setText(f"Frames use {_size(used)}" + (f" of the {_size(budget)} budget." if budget else ".")
-                             + " These can always be made again; clearing them only means analysing again.")
+        self.storage.setText(f"Generated files use {_size(used)}" + (f" of the {_size(budget)} budget." if budget else "."))
 
         path = native.worker_path()
         worker = status.worker or {}
@@ -276,6 +433,12 @@ class SomniumSettingsDialog(QDialog):
         )
         if answer == QMessageBox.StandardButton.Yes:
             self._service.clear_cache()
+
+    def _clear_preferences(self) -> None:
+        answer = QMessageBox.question(self, "Reset cinema preferences?",
+                                      "Clear stored viewing sessions and explicit recommendations feedback?")
+        if answer == QMessageBox.StandardButton.Yes:
+            self._service.clear_preferences()
             QTimer.singleShot(500, self.refresh)
 
     def _build(self) -> None:

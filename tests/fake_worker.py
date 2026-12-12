@@ -37,9 +37,9 @@ def crashed_before():
     return False
 
 
-send({"type": "ready", "worker": "fake", "version": "0.0-test", "protocol": 1, "stages": ["probe", "frames"],
+send({"type": "ready", "worker": "fake", "version": "0.0-test", "protocol": 1, "stages": ["probe", "frames", "shots"],
       "ffmpeg": "/bin/true", "ffprobe": "/bin/true", "tonemap": False, "pid": os.getpid(),
-      "versions": {"probe": 1, "frames": 1}})
+      "versions": {"probe": 1, "frames": 1, "shots": 1}})
 paused = False
 for line in sys.stdin:
     message = json.loads(line)
@@ -69,6 +69,12 @@ for line in sys.stdin:
                 "fingerprint": fingerprint, "size": size, "duration": 600.0, "width": 1920, "height": 800,
                 "display_aspect": 2.4, "fps": 24.0, "video_codec": "h264", "hdr": False, "transfer": "",
                 "audio": [], "subtitles": [], "chapters": []}})
+            continue
+        if stage == "shots":
+            sig = "80" * 64
+            send({"type": "stage_done", "id": job_id, "stage": "shots", "result": {"fps": 6.0, "samples": 3600, "version": 1,
+                  "shots": [{"s": 0.0, "e": 100.0, "k": "start", "g": sig}, {"s": 100.0, "e": 250.0, "k": "cut", "g": sig},
+                            {"s": 250.0, "e": 600.0, "k": "dissolve", "g": "40" * 64}]}})
             continue
         resume = (message.get("resume") or {}).get("frames") or {}
         start = int(resume.get("next", 0))

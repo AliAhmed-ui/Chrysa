@@ -7,11 +7,13 @@ import shutil
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from PyQt6.QtCore import QEvent, QTimer, QModelIndex, QObject, QRect, QRectF, QSize, Qt, QThread, pyqtSignal
+from PyQt6.QtCore import QEvent, QTimer, QModelIndex, QObject, QRect, QSize, Qt, QThread, pyqtSignal
 from PyQt6.QtGui import QColor, QFont, QKeyEvent, QPainter, QStandardItem, QStandardItemModel, QTransform
 from PyQt6.QtWidgets import (
     QAbstractItemView,
     QCompleter,
+    QFrame,
+    QGridLayout,
     QHBoxLayout,
     QInputDialog,
     QLabel,
@@ -21,6 +23,7 @@ from PyQt6.QtWidgets import (
     QMenu,
     QProgressBar,
     QPushButton,
+    QScrollArea,
     QSizePolicy,
     QStackedWidget,
     QStyle,
@@ -31,15 +34,17 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
-from .. import acquire, downloads, linkdl, presentation, search, sources, suggest
+from .. import acquire, downloads, linkdl, presentation, releases, search, sources, suggest
 from ..history import History
 from ..orb import ScrapingOrb
 from ..search import SearchError, SearchResult
 from . import icons, theme
+from .pages import SeasonBox
+from .signature import Disclosure, Rule, heading
 from .toggle import SegmentedControl
 
 RESULT_ROLE = Qt.ItemDataRole.UserRole
-WARNING_TEXT = "Warning: Searching here will enable the app to access the internet."
+WARNING_TEXT = "Search and Paste Link contact external sources. Allow internet access for this session to begin."
 PROXY_SETTING = "link.proxy"  # a proxy the user entered for Paste Link
 BROWSER_SETTING = "link.cookies_browser"  # the browser whose sign-in yt-dlp may use for Paste Link
 TITLE_ROLE = Qt.ItemDataRole.UserRole + 1  # what a suggestion puts in the search box
@@ -47,7 +52,7 @@ SUGGEST_DELAY_MS = 30  # ask almost every keystroke: early answers for the prefi
 
 
 def _dark() -> bool:
-    return theme._luminance(theme.BG) < 0.4
+    return True
 
 
 class SearchWorker(QThread):
@@ -84,10 +89,12 @@ class ResultDelegate(QStyledItemDelegate):
 
     def sizeHint(self, option: QStyleOptionViewItem, index: QModelIndex) -> QSize:
         result: SearchResult = index.data(RESULT_ROLE)
-        return QSize(option.rect.width(), 80 if result is not None and result.candidate is not None else 62)
+        return QSize(option.rect.width(), 84 if result is not None and result.candidate is not None else 68)
 
     def paint(self, painter: QPainter, option: QStyleOptionViewItem, index: QModelIndex) -> None:
         result: SearchResult = index.data(RESULT_ROLE)
+        if result is None:
+            return
         painter.save()
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
         rect = option.rect.adjusted(4, 2, -4, -2)
@@ -102,7 +109,9 @@ class ResultDelegate(QStyledItemDelegate):
             hover.setAlphaF(0.06)
             painter.setBrush(hover)
             painter.drawRoundedRect(rect, theme.RADIUS_S + 2, theme.RADIUS_S + 2)
-        text_rect = rect.adjusted(14, 8, -14, -8)
+        painter.setPen(QColor(theme.SEPARATOR))
+        painter.drawLine(rect.bottomLeft(), rect.bottomRight())
+        text_rect = rect.adjusted(12, 7, -12, -7)
         candidate = result.candidate
         title_font = QFont(option.font)
         title_font.setPixelSize(15)
@@ -121,12 +130,16 @@ class ResultDelegate(QStyledItemDelegate):
                 QRect(text_rect.left(), text_rect.top() + 24, text_rect.width(), 18), Qt.AlignmentFlag.AlignVCenter,
                 result.metadata)
         else:
-            spec = painter.fontMetrics().elidedText(presentation.spec_line(candidate) or result.title,
-                                                    Qt.TextElideMode.ElideRight, text_rect.width())
-            painter.drawText(QRect(text_rect.left(), text_rect.top() + 22, text_rect.width(), 18),
-                             Qt.AlignmentFlag.AlignVCenter, spec)
+            spec = presentation.spec_line(candidate) or result.title
+            if candidate.warnings:
+                spec += "   /   Review release warnings"
+                painter.setPen(QColor(theme.WARNING))
+            painter.drawText(QRect(text_rect.left(), text_rect.top() + 23, text_rect.width(), 18),
+                             Qt.AlignmentFlag.AlignVCenter,
+                             painter.fontMetrics().elidedText(spec, Qt.TextElideMode.ElideRight, text_rect.width()))
+            # size · health · speed · swarm · source, each in its own tone
             paint_segments(painter, presentation.status_segments(candidate),
-                           QRect(text_rect.left(), text_rect.top() + 42, text_rect.width(), 18))
+                           QRect(text_rect.left(), text_rect.top() + 44, text_rect.width(), 18))
         painter.restore()
 
 
@@ -159,7 +172,7 @@ class ResultList(QListWidget):
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
-        self.setObjectName("resultList")
+        self.setObjectName("veilResults")
         self.setItemDelegate(ResultDelegate(self))
         self.setMouseTracking(True)
         self.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
@@ -179,13 +192,14 @@ class ResultList(QListWidget):
         painter = QPainter(self.viewport())
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
         area = self.viewport().rect()
-        icons.paint(painter, "search", QRectF(area.center().x() - 16, area.center().y() - 64, 32, 32), theme.TEXT_MUTED)
-        painter.setFont(theme.type_font("headline"))
+        x = 2
+        y = min(38, max(8, area.height() // 8))
+        painter.setFont(theme.type_font("title"))
         painter.setPen(QColor(theme.TEXT_SOFT))
-        painter.drawText(QRect(0, area.center().y() - 20, area.width(), 26), Qt.AlignmentFlag.AlignCenter, self._empty[0])
+        painter.drawText(QRect(x, y, area.width() - x, 43), Qt.AlignmentFlag.AlignVCenter, self._empty[0])
         painter.setFont(theme.type_font("callout"))
         painter.setPen(QColor(theme.TEXT_MUTED))
-        painter.drawText(QRect(0, area.center().y() + 8, area.width(), 22), Qt.AlignmentFlag.AlignCenter, self._empty[1])
+        painter.drawText(QRect(x, y + 47, area.width() - x, 22), Qt.AlignmentFlag.AlignVCenter, self._empty[1])
         painter.end()
 
     def current_result(self) -> SearchResult | None:
@@ -210,9 +224,8 @@ class ResultDetail(QTextBrowser):
         super().__init__(parent)
         self.setObjectName("resultDetail")
         self.setOpenLinks(False)
-        self.setFocusPolicy(Qt.FocusPolicy.NoFocus)  # keyboard stays on the result list
-        self.setMinimumWidth(300)
-        self.setMaximumWidth(380)
+        self.setMinimumHeight(216)
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)  # the release report can scroll independently
         self.result: SearchResult | None = None
         self.show_result(None)
 
@@ -276,7 +289,8 @@ class DiscSpinner(QLabel):
 
     def start(self) -> None:
         self.setVisible(True)
-        self._timer.start()
+        if not theme.reduced_motion():
+            self._timer.start()
         self._tick()
 
     def stop(self) -> None:
@@ -358,6 +372,7 @@ class PasteLinkPanel(QWidget):
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(12)
+        layout.addWidget(heading("Download from a link", "sectionTitle"))
         layout.addLayout(row)
         layout.addWidget(self.status)
         layout.addStretch(1)
@@ -405,7 +420,7 @@ class DownloadRow(QWidget):
         self.bar = QProgressBar()
         self.bar.setObjectName("downloadBar")
         self.bar.setRange(0, 1000)
-        self.bar.setFixedHeight(8)
+        self.bar.setFixedHeight(3)
         self.bar.setTextVisible(False)
         self.bar.setAccessibleName("Download progress")
         self.action_button = QPushButton()
@@ -415,7 +430,7 @@ class DownloadRow(QWidget):
         self.action_button.clicked.connect(lambda: self.actionRequested.emit(self._action))
         self._action = ""
         self.details_button = QPushButton("Download details")
-        self.details_button.setObjectName("sourcesButton")
+        self.details_button.setObjectName("disclosureButton")
         self.details_button.setFlat(True)
         self.details_button.setCheckable(True)
         self.details_button.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -425,7 +440,8 @@ class DownloadRow(QWidget):
         self.details.setWordWrap(True)
         self.details.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         self.details.setVisible(False)
-        self.details_button.toggled.connect(self.details.setVisible)
+        self._checks_available = False
+        self.details_button.toggled.connect(self._expand_details)
         self.download: downloads.Download | None = None  # set while running
         self.entry: dict | None = None  # set while interrupted, awaiting restart
         self.state = QLabel("Starting…")
@@ -477,7 +493,7 @@ class DownloadRow(QWidget):
         headline, tone = presentation.download_status(download)
         self.state.setText(headline)
         self.state.setStyleSheet(f"color: {presentation.tone_color(tone, dark, theme)};" if tone != "muted" else "")
-        self.speed.setText(f"↓ {human_size(download.speed)}/s" if download.speed and download.state == "downloading" else "")
+        self.speed.setText(f"{human_size(download.speed)}/s" if download.speed and download.state == "downloading" else "")
         stats = presentation.download_stats(download)
         if stats and download.state == "downloading":
             stats = f"{download.progress * 100:.0f}% · {stats}"  # the slim bar carries no text
@@ -492,12 +508,20 @@ class DownloadRow(QWidget):
         if download.kind == "link" and download.state != "rejected":
             text = ""  # a pasted link that passed every check needs no checklist
         if download.state == "rejected" and download.message:
-            text += f"<br><b>{download.message}</b>"
+            text += f"<br><b>{html.escape(download.message)}</b>"
         self.checks.setText(text)
-        self.checks.setVisible(bool(text))
+        self._checks_available = bool(text)
+        self.checks.setVisible(self._checks_available and (self.details_button.isChecked() or download.state == "rejected"))
         self.bar.setVisible(download.state in ("queued", "downloading", "finished", "validating"))
         if download.kind == "link":
             self._show_link_extras(download)
+        else:
+            self.details_button.setVisible(self._checks_available)
+
+    def _expand_details(self, expanded: bool) -> None:
+        self.details.setVisible(expanded and bool(self.details.text()))
+        self.checks.setVisible(self._checks_available and (expanded or self.download is not None
+                                                           and self.download.state == "rejected"))
 
     ACTION_TEXT = {"retry": "Try again", "proxy": "Set proxy…", "cookies": "Choose browser…"}
 
@@ -508,9 +532,10 @@ class DownloadRow(QWidget):
         lines = [attempt.line() for attempt in download.attempts]
         self.details.setText("\n".join(lines))
         has_details = bool(lines) and (download.state == "failed" or len(lines) > 1)
-        self.details_button.setVisible(has_details)
-        if not has_details:
+        self.details_button.setVisible(has_details or self._checks_available)
+        if not (has_details or self._checks_available):
             self.details_button.setChecked(False)
+        self._expand_details(self.details_button.isChecked())
         self.title.setToolTip(download.target)
 
 
@@ -532,6 +557,7 @@ class DownloadPage(QWidget):
 
     changeFolderRequested = pyqtSignal()
     mediaAdmitted = pyqtSignal(list)  # final paths of newly verified downloads
+    releaseStarted = pyqtSignal(object)  # releases.Release (or None) of a download that started or resumed
     suggestionsReady = pyqtSignal(int, str, object)  # request id, query, list[suggest.Suggestion] (from a pool thread)
 
     def __init__(self, client_dir=None, parent: QWidget | None = None, state_file=None, db=None,
@@ -542,6 +568,7 @@ class DownloadPage(QWidget):
         self._settings = settings  # anything with setting(key) / set_setting(key, value), e.g. the Library
         self._memory: dict[str, str] = {}
         self.selected_url: str | None = None
+        self._display_results: list[SearchResult] = []
         self._request_id = 0
         self._worker: SearchWorker | None = None
         self.db = db
@@ -563,31 +590,29 @@ class DownloadPage(QWidget):
         self.updateReceived.connect(self._show_update)
         self.admittedReceived.connect(self.mediaAdmitted)
 
-        header = QHBoxLayout()
-        title = QLabel("Search & Download")
-        title.setObjectName("pageTitle")
-        header.addWidget(title)
-        header.addSpacing(16)
+        self.title = heading("Discovery Lounge")
+        self.title.setObjectName("pageTitle")
         self.mode = SegmentedControl("Search", "Paste Link")
         self.mode.setAccessibleName("Download mode")
         self.mode.setToolTip("Search for a title, or paste a link to download")
         self.mode.toggled.connect(self._set_mode)
-        header.addWidget(self.mode)
         self.folder_label = ElidedLabel(mode=Qt.TextElideMode.ElideMiddle)  # gives way to the title when narrow
         self.folder_label.setObjectName("statusLabel")
-        self.folder_label.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        self.folder_label.setAlignment(Qt.AlignmentFlag.AlignVCenter)
         self.folder_button = QPushButton("Change download folder")
         self.folder_button.setCursor(Qt.CursorShape.PointingHandCursor)
         self.folder_button.clicked.connect(self.changeFolderRequested)
-        header.addWidget(self.folder_label, 1)
-        header.addWidget(self.folder_button)
+        folder_row = QHBoxLayout()
+        folder_row.addWidget(self.folder_label, 1)
+        folder_row.addWidget(self.folder_button)
         self.set_download_dir(self.client.directory)
 
         self.search_box = QLineEdit()
         self.search_box.setObjectName("searchBox")
-        self.search_box.setMinimumHeight(52)
+        self.search_box.setMinimumHeight(54)
         self.search_box.setProperty("large", True)  # styled in theme.py
-        self.search_box.setPlaceholderText("Search for a video…")
+        self.search_box.setPlaceholderText("Search by film or series title")
+        self.search_box.addAction(icons.icon("search", theme.TEXT_MUTED), QLineEdit.ActionPosition.LeadingPosition)
         self.search_box.setEnabled(False)
         self.search_box.returnPressed.connect(self._run_search)
         self.search_box.textEdited.connect(self._search_typed)
@@ -619,29 +644,63 @@ class DownloadPage(QWidget):
         self.warning.setWordWrap(True)
         self.warning.setObjectName("inlineWarning")
         self.allow_button = QPushButton("Allow Internet Access")
+        self.allow_button.setObjectName("outline")
         self.allow_button.setCursor(Qt.CursorShape.PointingHandCursor)
         self.allow_button.clicked.connect(self.allow_internet)
-        warning_row = QHBoxLayout()
+        self.notice = QFrame()
+        self.notice.setObjectName("veilNotice")
+        warning_row = QHBoxLayout(self.notice)
+        warning_row.setContentsMargins(0, 4, 0, 4)
+        warning_row.setSpacing(16)
         warning_row.addWidget(self.warning, 1)
         warning_row.addWidget(self.allow_button)
 
         self.results = ResultList()
         self.results.selectRequested.connect(self._select)
         self.results.downloadRequested.connect(self._download_result)
-        self.results.set_placeholder("Search for movies and shows", "Allow internet access above to begin.")
+        self.results.set_placeholder("Start with a title", "Once internet access is enabled, matching releases appear here.")
         self.results.currentItemChanged.connect(
-            lambda item, _old: self.detail.show_result(item.data(RESULT_ROLE) if item else None))
+            lambda item, _old: self._show_selection(item.data(RESULT_ROLE) if item else None))
         self.orb = ScrapingOrb(self.results.viewport(), dark=_dark())
         self.detail = ResultDetail()
-        self.detail.setVisible(False)
-        self.status = QLabel("Allow internet access to start searching.")
+        self.result_summary = heading("", "sectionTitle")
+        self.result_summary.setWordWrap(True)
+        self.result_summary.setMaximumHeight(108)
+        self.result_meta = heading("", "hint")
+        self.result_meta.setWordWrap(True)
+        self.result_warning = heading("", "inlineWarning")
+        self.result_warning.setWordWrap(True)
+        self.result_warning.hide()
+        self.release_details = Disclosure("Release details", self.detail)
+        self.release_details.button.setChecked(True)  # the full torrent report shows, as it always did
+        self.result_download = QPushButton("Download selected release")
+        self.result_download.setObjectName("primary")
+        self.result_download.clicked.connect(self._download_selected)
+        self.selection = QScrollArea()
+        self.selection.setFixedWidth(350)
+        self.selection.setWidgetResizable(True)
+        self.selection.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.selection.setObjectName("veilSelection")
+        selected_release = QWidget()
+        self.selection.setWidget(selected_release)
+        self.release_details.expanded.connect(self._reveal_release_report)
+        selection = QVBoxLayout(selected_release)
+        selection.setContentsMargins(16, 10, 6, 6)
+        selection.setSpacing(10)
+        selection.addWidget(self.result_summary)
+        selection.addWidget(self.result_meta)
+        selection.addWidget(self.result_warning)
+        selection.addWidget(self.result_download, 0, Qt.AlignmentFlag.AlignLeft)
+        selection.addWidget(self.release_details, 1)  # the report takes the rest of the pane
+        self.selection.hide()
+        self.status = QLabel()
         self.status.setObjectName("hint")
         self.status.setWordWrap(True)
         self.sources_button = SourcesButton()
         self.downloads_list = DownloadList()
         self.downloads_list.setObjectName("downloadList")
-        self.downloads_list.setMinimumHeight(200)
-        self.downloads_list.setMaximumHeight(320)
+        self.downloads_list.setMinimumHeight(116)
+        self.downloads_list.setMaximumHeight(236)
         self.downloads_list.setVisible(False)
         self.downloads_list.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
         self.downloads_list.setToolTip("Select a download and press C to cancel it and delete the partial file")
@@ -655,30 +714,52 @@ class DownloadPage(QWidget):
         search_layout = QVBoxLayout(self.search_view)
         search_layout.setContentsMargins(0, 0, 0, 0)
         search_layout.setSpacing(12)
-        search_layout.addWidget(self.search_box)
         search_layout.addWidget(self.correction)
         self.spinner = DiscSpinner()
         status_row = QHBoxLayout()
         status_row.setSpacing(8)
         status_row.addWidget(self.spinner)
         status_row.addWidget(self.status, 1)
+        self.sort = SeasonBox()
+        self.sort.setAccessibleName("Sort results")
+        self.sort.addItems(["Ranked", "Title A–Z"])
+        self.sort.setVisible(False)
+        self.sort.currentIndexChanged.connect(self._populate_results)
+        status_row.addWidget(self.sort)
         status_row.addWidget(self.sources_button)
-        search_layout.addLayout(status_row)
+        catalogue = QHBoxLayout()
+        self.results_title = heading("Releases", "sectionTitle")
+        catalogue.addWidget(self.results_title)
+        catalogue.addStretch(1)
+        catalogue.addLayout(status_row)
+        search_layout.addLayout(catalogue)
+        search_layout.addWidget(Rule())
         body = QHBoxLayout()
         body.setSpacing(12)
         body.addWidget(self.results, 1)
-        body.addWidget(self.detail)
+        body.addWidget(self.selection, 0)
         search_layout.addLayout(body, 1)
         self.stack = QStackedWidget()
         self.stack.addWidget(self.search_view)
         self.stack.addWidget(self.link_panel)
 
+        input_column = QVBoxLayout()
+        input_column.setSpacing(8)
+        input_column.addWidget(self.mode, 0, Qt.AlignmentFlag.AlignLeft)
+        input_column.addWidget(self.search_box)
+        masthead = QGridLayout()
+        masthead.setColumnStretch(0, 4)
+        masthead.setColumnStretch(1, 6)
+        masthead.setHorizontalSpacing(32)
+        masthead.addWidget(self.title, 0, 0, Qt.AlignmentFlag.AlignVCenter)
+        masthead.addLayout(input_column, 0, 1)
+        masthead.addWidget(self.notice, 1, 1)
+
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(theme.SIDE_MARGIN, 24, theme.SIDE_MARGIN, 20)
+        layout.setContentsMargins(theme.EDITORIAL_GUTTER, 32, theme.EDITORIAL_GUTTER, 16)
         layout.setSpacing(12)
-        layout.addLayout(header)
-        layout.addSpacing(6)
-        layout.addLayout(warning_row)
+        layout.addLayout(masthead)
+        layout.addSpacing(20)
         layout.addWidget(self.stack, 1)
         layout.addWidget(self.downloads_list)
         for entry in self.client.saved():
@@ -686,6 +767,8 @@ class DownloadPage(QWidget):
             row.entry = entry
         self.hint = QLabel()
         self.hint.setObjectName("statusLabel")
+        layout.addWidget(Rule())
+        layout.addLayout(folder_row)
         layout.addWidget(self.hint)
         self._set_mode(False)
 
@@ -703,12 +786,12 @@ class DownloadPage(QWidget):
     def allow_internet(self) -> None:
         self.internet_allowed = True
         self.allow_button.setEnabled(False)
-        self.allow_button.setText("Internet Access Allowed")
+        self.notice.hide()
         self.search_box.setEnabled(True)
         self.link_panel.set_enabled(True)
         (self.link_panel if self.mode.isChecked() else self.search_box).setFocus()
         self.results.set_placeholder("Search for movies and shows", "Type a title and press Enter.")
-        self.status.setText("Type a title and press Enter.")
+        self.status.clear()
         suggest.warm()
         self._resume_interrupted()
 
@@ -727,6 +810,7 @@ class DownloadPage(QWidget):
                 continue
             self._bind_row(download, row)
             row.show_message("Resuming where it left off…")
+            self.releaseStarted.emit(releases.classify((entry.get("meta") or {}).get("title") or entry.get("name", "")))
 
     def focus_search(self) -> None:
         if self.mode.isChecked() and self.link_panel.link_box.isEnabled():
@@ -752,6 +836,7 @@ class DownloadPage(QWidget):
     def _set_mode(self, paste: bool) -> None:
         """Search (a title, ranked results) or Paste Link (one address, yt-dlp)."""
         self.stack.setCurrentWidget(self.link_panel if paste else self.search_view)
+        self.search_box.setVisible(not paste)
         self.hint.setText(
             "Enter or Download starts it   ·   select a download below and press C to cancel it" if paste else
             "↑/↓ move   ·   Enter or click selects   ·   D downloads the highlighted result   ·   "
@@ -899,12 +984,10 @@ class DownloadPage(QWidget):
         self._progress, self._expected = {}, 0
         self.status.setText("Fetching results…")
         self.spinner.start()
-        self.results.clear()  # the old results make way for the orb until the new ones arrive
-        self.detail.show_result(None)
+        self.set_results([])
         self.selected_url = None
         self._confirm = None
-        if hasattr(self.results, "set_placeholder"):
-            self.results.set_placeholder("")
+        self.results.set_placeholder("")  # the orb fills the empty list until the results arrive
         self.orb.set_style(_dark())
         self.orb.start()
         worker = SearchWorker(self._request_id, query, self, correct=correct)
@@ -953,25 +1036,73 @@ class DownloadPage(QWidget):
             self.orb.stop()
             self.sources_button.refresh()
             self.status.setText(message)
+            self.results.set_placeholder("Search unavailable", "Check the connection or try a different title.")
 
     def set_results(self, found: list[SearchResult]) -> None:
+        self._display_results = found
+        self.sort.setVisible(bool(found))
+        self._populate_results()
+
+    def _populate_results(self, _index: int = 0) -> None:
+        current = self.results.current_result()
         self.results.clear()
         self.selected_url = None
-        for result in found:
+        found = self._display_results
+        if self.sort.currentIndex() == 1:
+            found = sorted(found, key=lambda result: (result.candidate.display_title if result.candidate else result.title).casefold())
+        selected_row = 0
+        for index, result in enumerate(found):
             self._titles[result.target_url] = result.candidate.display_title if result.candidate else result.title
             self._results[result.target_url] = result
             item = QListWidgetItem()
             item.setData(RESULT_ROLE, result)
+            item.setData(Qt.ItemDataRole.AccessibleTextRole,
+                         result.candidate.display_title if result.candidate else result.title)
+            item.setData(Qt.ItemDataRole.AccessibleDescriptionRole,
+                         presentation.spec_line(result.candidate) if result.candidate else result.metadata)
             self.results.addItem(item)
-        self.detail.setVisible(bool(found))
-        if found:
-            self.results.setCurrentRow(0)
+            if current is not None and current.target_url == result.target_url:
+                selected_row = index
+        self.results.setCurrentRow(selected_row if found else -1)
+        self.selection.setVisible(bool(found))
 
-    # ------------------------------------------------------------ selecting
+    def _reveal_release_report(self, expanded: bool) -> None:
+        if expanded:
+            # Let Qt finish resizing the contents before aligning the report's first line.
+            QTimer.singleShot(0, self._scroll_to_release_report)
+        else:
+            self.selection.verticalScrollBar().setValue(0)
+
+    def _scroll_to_release_report(self) -> None:
+        if self.detail.isVisible():
+            y = self.detail.mapTo(self.selection.widget(), self.detail.rect().topLeft()).y()
+            self.selection.verticalScrollBar().setValue(y)
+
+    def _show_selection(self, result: SearchResult | None) -> None:
+        self.detail.show_result(result)
+        if result is None:
+            self.result_summary.clear()
+            self.result_meta.clear()
+            self.result_warning.hide()
+            return
+        candidate = result.candidate
+        title = candidate.display_title if candidate else result.title
+        self.result_summary.setText(title)
+        self.result_summary.setToolTip(title)
+        self.result_meta.setText(presentation.spec_line(candidate) if candidate else result.metadata)
+        self.result_download.setAccessibleName(f"Download {title}")
+        warnings = candidate.warnings if candidate else []
+        self.result_warning.setText(" / ".join(warnings))
+        self.result_warning.setVisible(bool(warnings))
+
+    def _download_selected(self) -> None:
+        result = self.results.current_result()
+        if result is not None:
+            self._download_result(result)
 
     def _select(self, result: SearchResult) -> None:
         self.selected_url = result.target_url
-        self.detail.show_result(result)
+        self._show_selection(result)
         self.status.setText(f"Selected: {result.title} — press D to download.")
 
     def _download_result(self, result: SearchResult) -> None:
@@ -989,7 +1120,7 @@ class DownloadPage(QWidget):
             candidate.info_hash if candidate else sources.info_hash(target_url))
         if reason and (hard or self._confirm != target_url):
             self._confirm = None if hard else target_url
-            self.status.setText(reason if hard else f"{reason} Press D again to download it anyway.")
+            self.status.setText(reason if hard else f"{reason} Choose Download again or press D to continue.")
             return
         self._confirm = None
         meta = {**candidate.meta(), "release_key": acquire.release_key(candidate.release)} if candidate else {}
@@ -1003,6 +1134,7 @@ class DownloadPage(QWidget):
         title = self._titles.get(target_url) or target_url[:80]
         download.name = download.name or title
         self._bind_row(download, self._add_row(title)[1])
+        self.releaseStarted.emit(candidate.release if candidate else releases.classify(title))
         self.status.setText("Download started in the background. Its file list is checked before anything is fetched.")
 
     def _add_row(self, title: str, message: str = "") -> tuple[QListWidgetItem, DownloadRow]:
@@ -1013,6 +1145,7 @@ class DownloadPage(QWidget):
         item.setSizeHint(row.sizeHint())
         self.downloads_list.addItem(item)
         self.downloads_list.setItemWidget(item, row)
+        row.details_button.toggled.connect(lambda _checked: item.setSizeHint(row.sizeHint()))
         self.downloads_list.setVisible(True)
         self.downloads_list.scrollToBottom()
         return item, row

@@ -12,8 +12,9 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 from tests.helpers import MB, LibraryCase, make_tree  # noqa: E402
 
 try:
-    from PyQt6.QtCore import QEventLoop, QTimer
-    from PyQt6.QtWidgets import QApplication
+    from PyQt6.QtCore import QEventLoop, QTimer, Qt
+    from PyQt6.QtTest import QTest
+    from PyQt6.QtWidgets import QApplication, QLabel, QMenu, QPushButton
 
     from chrysa.ui_apple import theme
     from chrysa.ui_apple.main_window import MainWindow
@@ -56,14 +57,17 @@ class BrowsingWindow(LibraryCase):
         self.window.close()
         self.spin(50)
 
-    def test_analytics_dashboard_opens_from_the_sidebar(self):
+    def test_analytics_dashboard_is_available_from_settings(self):
         from chrysa.ui_apple.analytics import AnalyticsDashboardWidget
 
         movie = self.library.movies()[0]
         self.library.save_progress(movie.id, 600, movie.duration)
         dialog = AnalyticsDashboardWidget(self.library, self.window)
         dialog.show()
-        self.assertEqual(self.window.top_bar.analytics.text(), "Watch Analytics")
+        settings = self.window._settings_menu()
+        analytics = next(action.menu() for action in settings.actions() if action.text() == "Watch Analytics")
+        self.assertEqual([action.text() for action in analytics.actions()],
+                         ["View Watch Analytics…", "Enable Watch Analytics"])
         self.assertEqual(dialog._total.text(), "0.17 h")
         self.assertEqual(dialog._rate.text(), "0%")
         dialog.grab()  # paints the charts
@@ -99,13 +103,17 @@ class BrowsingWindow(LibraryCase):
     def titles(self, row):
         return [card.model.title for card in row.cards()]
 
-    def test_home_rows(self):
+    def test_home_collection_groups_shows_movies_and_others_in_order(self):
         home = self.window.home
-        self.assertEqual(self.titles(home.shows_row), ["Friends"])
-        self.assertEqual(self.titles(home.movies_row), ["Heat", "Tenet"])
-        self.assertEqual(self.titles(home.others_row), ["ES Project Demo"])
-        self.assertEqual(home.shows_row.cards()[0].model.subtitle, "2 Seasons · 6 Episodes")
-        self.assertEqual(home.movies_row.cards()[0].model.subtitle, "1995 · 2h 50m")
+        headings = [label for label in home.collection.findChildren(QLabel) if label.isVisible()]
+        self.assertEqual([label.text() for label in headings], ["The Collection", "Shows", "Movies", "Others"])
+        positions = [label.mapTo(home.collection, label.rect().topLeft()).y() for label in headings]
+        self.assertEqual(positions, sorted(set(positions)))
+        self.assertFalse(home.collection.findChildren(QPushButton, "collectionFilter"))
+        self.assertEqual(self.titles(home.collection_grids["shows"]), ["Friends"])
+        self.assertEqual(self.titles(home.collection_grids["movies"]), ["Heat", "Tenet"])
+        self.assertEqual(self.titles(home.collection_grids["others"]), ["ES Project Demo"])
+        self.assertEqual(home.collection_grids["movies"].cards()[0].model.subtitle, "1995")
         self.assertTrue(home.continue_row.isHidden(), "nothing has been watched yet")
         self.assertFalse(self.window.grab().isNull())
 
@@ -121,20 +129,77 @@ class BrowsingWindow(LibraryCase):
         self.assertAlmostEqual(cards[1].model.progress, 4000 / 10227, places=3)
         self.assertFalse(self.window.home.continue_row.isHidden())
 
-    def test_tabs_and_search(self):
-        window = self.window
-        window.show_tab("movies")
-        self.assertIs(window.pages.currentWidget(), window.movies_page)
-        self.assertEqual(len(window.movies_page._grid.cards()), 2)
-        window.show_tab("shows")
-        self.assertEqual(len(window.shows_page._grid.cards()), 1)
+    def test_continue_watching_shows_posters_not_frames(self):
+        heat = self.by_title("Heat")
+        show = self.library.shows()[0]
+        episode = self.library.episodes(show.id)[0]
+        art = {}
+        for name in ("heat", "friends"):
+            art[name] = str(self.tmp / f"{name}.jpg")
+            with open(art[name], "wb") as handle:
+                handle.write(b"\xff\xd8")
+        self.library.set_media_poster(heat.id, art["heat"])
+        self.library.set_show_poster(show.id, art["friends"])
+        self.library.save_progress(heat.id, 4000, 10227)
+        self.library.save_progress(episode.id, 600, 1300)
+        tenet = self.by_title("Tenet")
+        self.library.save_progress(tenet.id, 100, 9009)
+        self.window.reload()
+        cards = {c.model.title: c.model for c in self.window.home.continue_row.cards()}
+        self.assertEqual((cards["Heat"].image, cards["Heat"].poster, cards["Heat"].poster_art), (art["heat"], True, True))
+        self.assertEqual(cards["Friends"].image, art["friends"], "an episode shows its series' poster")
+        self.assertFalse(cards["Tenet"].poster_art, "no poster yet: a typographic cover, not a random frame")
 
+    def test_downloads_look_up_posters_when_they_start_and_when_they_land(self):
+        from unittest import mock
+
+        from chrysa import releases
+
+        window = self.window
+        with mock.patch.object(window.posters, "prefetch") as prefetch, \
+             mock.patch.object(window.posters, "attach") as attach:
+            window.download_page.releaseStarted.emit(releases.classify("Arrival.2016.1080p.BluRay.x264"))
+            window.download_page.releaseStarted.emit(releases.classify("Friends.S03E01.720p.WEB"))
+            window.download_page.releaseStarted.emit(None)  # a pasted link
+            self.assertEqual(prefetch.call_args_list, [mock.call("movie", "arrival", 2016),
+                                                       mock.call("show", "friends", None)])
+            make_tree(self.media, {"Arrival (2016)/Arrival.2016.1080p.mp4": 5 * MB})
+            landed = str(self.media / "Arrival (2016)")
+            window._media_admitted([landed])
+            self.wait_for(lambda: attach.called)
+            self.assertEqual(attach.call_args.args[0], [landed])
+
+    def test_expandable_search_returns_to_the_grouped_collection(self):
+        window = self.window
+        home = window.home
+
+        self.assertFalse(window.top_bar.search_tray.isVisible())
+        window.top_bar.search_button.click()
+        self.assertTrue(window.top_bar.search_tray.isVisible())
         window.top_bar.search.setText("tenet")
         self.wait_for(lambda: window.pages.currentWidget() is window.search_page)
         movies = window.search_page._sections["movies"][1].cards()
         self.assertEqual([c.model.title for c in movies], ["Tenet"])
-        window.top_bar.search.clear()
-        self.wait_for(lambda: window.pages.currentWidget() is window.shows_page)
+        QTest.keyClick(window.top_bar.search, Qt.Key.Key_Escape)
+        self.wait_for(lambda: window.pages.currentWidget() is home)
+        self.assertFalse(window.top_bar.search_tray.isVisible())
+        self.assertEqual(self.titles(home.collection_grids["shows"]), ["Friends"])
+        self.assertEqual(self.titles(home.collection_grids["movies"]), ["Heat", "Tenet"])
+
+    def test_library_shortcuts_remain_active_from_header_focus(self):
+        from unittest import mock
+
+        window = self.window
+        button = window.top_bar.search_button
+        button.setFocus()
+        self.spin(30)
+        with mock.patch.object(window, "rescan") as rescan:
+            QTest.keyClick(button, Qt.Key.Key_R, Qt.KeyboardModifier.ControlModifier)
+            rescan.assert_called_once_with(manual=True)
+        button.click()
+        window.top_bar.close_search_button.setFocus()
+        QTest.keyClick(window.top_bar.close_search_button, Qt.Key.Key_Escape)
+        self.assertFalse(window.top_bar.search_tray.isVisible())
 
     def test_show_page_lists_seasons_and_episodes(self):
         window = self.window
@@ -164,94 +229,76 @@ class BrowsingWindow(LibraryCase):
         shutil.rmtree(self.media / "Friends")
         window.rescan(manual=True)
         self.wait_for(lambda: not window.is_scanning and window.pages.currentWidget() is window.home)
-        self.assertEqual(self.titles(window.home.shows_row), [])
+        self.assertEqual(self.titles(window.home.collection_grids["shows"]), [])
+        self.assertTrue(window.home.collection_grids["shows"].parentWidget().isHidden())
 
-    def test_cycling_themes_restyles_everything_and_persists(self):
-        from chrysa.ui_apple.themes import THEMES
-
+    def test_signature_renders_home_and_collection_without_theme_switch(self):
         window = self.window
-        start = theme.manager.current_theme_key
-        self.addCleanup(theme.manager.set_theme, start)
-        saved = []
-        theme.manager.bind_storage(lambda: None, lambda key: (saved.append(key), self.library.set_setting("ui.theme", key)))
-        window.show_tab("movies")
-        seen = []
-        for _ in THEMES:
-            window.top_bar.theme_button.click()
-            self.spin(20)
-            palette = theme.manager.get_current_theme()
-            seen.append(palette["key"])
-            self.assertIn(palette["display_name"], window.top_bar.theme_button.text())
-            self.assertEqual(theme.BG, palette["bg_base"])
-            self.assertIn(palette["bg_base"], self.app.styleSheet())
+        self.assertFalse(hasattr(window.top_bar, "theme_button"))
+        self.assertIn(theme.BG, self.app.styleSheet())
+        for tab in ("movies", "home"):
+            window.show_tab(tab)
             self.assertFalse(window.grab().isNull())
-            window.show_tab("home")
-            self.assertFalse(window.grab().isNull())
-            window.show_tab("movies")
-        self.assertEqual(sorted(seen), sorted(THEMES))
-        self.assertEqual(theme.manager.current_theme_key, start)  # a full lap returns to the start
-        self.assertEqual(saved, seen)
-        self.assertEqual(self.library.setting("ui.theme"), start)
 
-    def test_backdrop_stays_atmospheric_and_follows_the_theme(self):
-        from PyQt6.QtCore import QRectF
-        from PyQt6.QtGui import QColor, QImage, QPainter
+    def test_management_actions_and_activity_are_contextual(self):
+        window = self.window
+        self.assertIsNone(window.findChild(type(window.top_bar), "sidebar"))
+        from unittest import mock
 
-        from chrysa.ui_apple import backdrop as bd
-        from chrysa.ui_apple.themes import THEMES
+        button = window.top_bar.library_tools_button
+        self.assertTrue(button.isVisible())
+        self.assertEqual(button.text(), "Library tools")
+        with mock.patch.object(window, "_display_header_menu") as display, \
+             mock.patch.object(window, "fetch_details") as fetch_details, \
+             mock.patch.object(window, "fetch_subtitles") as fetch_subtitles:
+            button.click()
+            menu, _position = display.call_args.args
+            actions = {action.text(): action for action in menu.actions() if not action.isSeparator()}
+            self.assertEqual(set(actions), {
+                "Add Folders…", "Manage Folders…", "Rescan Library",
+                "Fetch Subtitles", "Fetch Details", "Watch Analytics",
+            })
+            self.assertEqual(actions["Fetch Subtitles"].toolTip(), "Uses internet access")
+            self.assertEqual(actions["Fetch Details"].toolTip(), "Uses internet access")
+            actions["Fetch Details"].trigger()
+            actions["Fetch Subtitles"].trigger()
+            fetch_details.assert_called_once()
+            fetch_subtitles.assert_called_once()
+        self.assertFalse(window.top_bar.activity_drawer.isVisible())
+        window.top_bar.activity.log("INFO", "Testing activity")
+        window.top_bar.activity_button.click()
+        self.assertTrue(window.top_bar.activity_drawer.isVisible())
+        self.assertIn("Testing activity", window.top_bar.activity.toPlainText())
+        window.top_bar.activity_drawer.close()
 
-        start = theme.manager.current_theme_key
-        self.addCleanup(theme.manager.set_theme, start)
-        shared = bd.backdrop()
-        for key in THEMES:
-            theme.manager.set_theme(key)
-            self.assertEqual(shared.key, key)
-            if THEMES[key]["flat"]:  # the Apple themes paint a plain page by design
-                continue
-            shared._fade = 1.0
-            for size in ((300, 200), (1600, 900)):  # tiny and large windows both draw cleanly
-                image = QImage(*size, QImage.Format.Format_ARGB32)
-                image.fill(QColor(theme.BG))
-                painter = QPainter(image)
-                shared.paint(painter, QRectF(image.rect()))
-                painter.end()
-                base = QColor(theme.BG)
-                samples = [image.pixelColor(x, y) for x in range(0, size[0], 7) for y in range(0, size[1], 7)]
-                mean = sum(
-                    abs(c.red() - base.red()) + abs(c.green() - base.green()) + abs(c.blue() - base.blue())
-                    for c in samples
-                ) / (3 * len(samples))
-                # Visible, but most of the canvas stays background so content keeps priority.
-                self.assertLess(mean, 60, f"{key} backdrop floods the page")
-            self.assertTrue(any(
-                image.pixelColor(x, y) != QColor(theme.BG) for x in range(0, 1600, 5) for y in range(0, 900, 5)
-            ), f"{key} drew nothing")
-
-    def test_sidebar_tools_order_and_online_notice(self):
-        from PyQt6.QtWidgets import QLabel, QPushButton
-
-        bar = self.window.sidebar
-        order = [b.text() for b in bar.findChildren(QPushButton, "sidebarAction")]
-        tools = order[order.index("Fetch Subtitles"):order.index("Watch Analytics") + 1]
-        self.assertEqual(tools, ["Fetch Subtitles", "Fetch Details", "Watch Analytics"])
-        notice = bar.findChild(QLabel, "onlineNotice")
-        self.assertEqual(notice.text(), "Notice: Using these tools requires internet access.")
-        self.assertIn(theme.ERROR, bar.styleSheet() + self.app.styleSheet())
-
-    def test_details_buttons_are_on_continue_shows_and_movies_but_not_other_videos(self):
+    def test_card_details_are_contextual(self):
         heat = self.by_title("Heat")
         self.library.save_progress(heat.id, 4000, 10227)
         self.window.reload()
         home = self.window.home
-        for row in (home.continue_row, home.shows_row, home.movies_row):
-            self.assertTrue(row.cards() and all(c._details is not None for c in row.cards()), row)
-        self.assertTrue(all(c._details is None for c in home.others_row.cards()))
-        for page in (self.window.shows_page, self.window.movies_page):
-            self.assertTrue(all(c._details is not None for c in page._grid.cards()))
+        collection_cards = [card for grid in home.collection_grids.values() for card in grid.cards()]
+        for card in [*home.continue_row.cards(), *collection_cards]:
+            self.assertIsNotNone(card._details)
+            self.assertTrue(card._details.isHidden())
+        card = home.continue_row.cards()[0]
+        card.setFocus()
+        self.spin(20)
+        self.assertTrue(card._details.isVisible())
+
+    def test_contextual_details_disappear_when_focus_leaves_the_action(self):
+        window = self.window
+        first, second = window.home.collection_grids["movies"].cards()
+        first.setFocus()
+        self.spin(15)
+        first._details.setFocus()
+        self.assertTrue(first._details.isVisible())
+        second.setFocus()
+        self.spin(15)
+        self.assertTrue(first._details.isHidden())
 
     def test_details_button_opens_the_movie_and_show_pages(self):
         window = self.window
-        heat = next(c for c in window.home.movies_row.cards() if c.model.title == "Heat")
+        heat = window.home.collection_grids["movies"].cards()[0]
         heat._details.click()
         self.assertIs(window.pages.currentWidget(), window.movie_page)
         self.assertEqual(window.movie_page.banner._title, "Heat")
@@ -259,7 +306,7 @@ class BrowsingWindow(LibraryCase):
         window.go_back()
         self.assertIs(window.pages.currentWidget(), window.home)
 
-        show = window.home.shows_row.cards()[0]
+        show = window.home.collection_grids["shows"].cards()[0]
         show._details.click()
         self.assertIs(window.pages.currentWidget(), window.show_page)
         window.go_back()
@@ -314,39 +361,94 @@ class BrowsingWindow(LibraryCase):
         window.open_details(heat)
         with mock.patch("chrysa.ui_apple.services.fetch_missing_details", fake_fetch):
             window.fetch_details()
-            self.assertFalse(window.sidebar.fetch_details.isEnabled())
+            busy_menu = window._library_menu(QMenu(window))
+            self.assertFalse(next(action for action in busy_menu.actions() if action.text().startswith("Fetch Details")).isEnabled())
             self.wait_for(lambda: window._details_fetch is None)
-        self.assertTrue(window.sidebar.fetch_details.isEnabled())
-        self.assertEqual(window.sidebar.fetch_details.text(), "Fetch Details")
+        menu = window._library_menu(QMenu(window))
+        self.assertTrue(next(action for action in menu.actions() if action.text() == "Fetch Details").isEnabled())
         self.assertEqual(window.movie_page._plot.text(), "A heist crew.")
 
-    def test_updates_install_report_and_are_checked_once_a_day(self):
-        import time
+    def test_a_found_update_is_offered_then_installed_and_restarted(self):
         from unittest import mock
 
         from chrysa import updater
 
         window, library = self.window, self.library
-        self.assertFalse(window._update_timer.isActive(), "the tests disable the daily check")
-        replies = []
+        self.assertFalse(window._update_timer.isActive(), "the tests disable the launch check")
+        asked = []
 
         def fake(apply=True, **_):
-            replies.append(apply)
-            return updater.UpdateResult(updater.UPDATED, "Chrysa 1.1.0 was installed (2 changes). Restart Chrysa.", "1.0.0", "1.1.0")
+            asked.append(apply)
+            if apply:
+                return updater.UpdateResult(updater.UPDATED, "Chrysa 1.1.0 was installed.", "1.0.0", "1.1.0")
+            return updater.UpdateResult(updater.AVAILABLE, "Chrysa 1.1.0 is available.", "1.0.0", "1.1.0")
 
-        with mock.patch("chrysa.ui_apple.services.check_for_update", fake):
+        with mock.patch("chrysa.ui_apple.services.check_for_update", fake), \
+             mock.patch.object(window, "_offer_update", side_effect=lambda result: window._install_update()) as offer, \
+             mock.patch.object(window, "restart") as restart:
             window.check_for_updates()
-            self.wait_for(lambda: window._update_check is None)
-        self.assertEqual(replies, [True])
-        self.assertIn("Restart Chrysa", window.sidebar.status.text())
-        self.assertTrue(updater.due(library.setting(updater.LAST_CHECK_SETTING), now=time.time() + 25 * 3600))
-        self.assertFalse(updater.due(library.setting(updater.LAST_CHECK_SETTING)))
+            self.wait_for(lambda: restart.called)
+        self.assertEqual(asked, [False, True], "it asks first; it installs only after the answer")
+        self.assertEqual(offer.call_args.args[0].new_version, "1.1.0")
+        self.assertIsNotNone(library.setting(updater.LAST_CHECK_SETTING))
 
-        library.set_flag(updater.AUTO_SETTING, False)  # no daily check, nothing installed by itself
-        with mock.patch("chrysa.ui_apple.services.check_for_update", fake):
-            window.check_for_updates()
-            self.assertIsNone(window._update_check)
-            self.assertEqual(replies, [True])
+    def test_declining_the_update_installs_nothing(self):
+        from unittest import mock
+
+        from chrysa import updater
+
+        window = self.window
+        available = updater.UpdateResult(updater.AVAILABLE, "Chrysa 1.1.0 is available.", "1.0.0", "1.1.0")
+        with mock.patch("chrysa.ui_apple.main_window.QMessageBox.exec"), \
+             mock.patch.object(window, "_install_update") as install:
+            window._offer_update(available)  # exec() returns without a click: "Later"
+        install.assert_not_called()
+
+    def test_a_new_ytdlp_is_announced_as_veil_updated(self):
+        from unittest import mock
+
+        from chrysa import updater
+
+        window = self.window
+        updated = updater.UpdateResult(updater.UPDATED, "yt-dlp was updated from 2026.10.26 to 2026.12.06.",
+                                       "2026.10.26", "2026.12.06")
+        with mock.patch("chrysa.ui_apple.services.update_ytdlp", lambda *a, **k: updated), \
+             mock.patch("chrysa.ui_apple.notify.desktop") as desktop:
+            window.update_veil()
+            self.wait_for(lambda: window._ytdlp_update is None)
+        desktop.assert_called_once()
+        self.assertEqual(desktop.call_args.args[0], "Veil is Updated")
+        self.assertIn("2026.12.06", window.top_bar.activity.toPlainText())
+
+        current = updater.UpdateResult(updater.CURRENT, "yt-dlp 2026.12.06 is current.", "2026.12.06")
+        with mock.patch("chrysa.ui_apple.services.update_ytdlp", lambda *a, **k: current), \
+             mock.patch("chrysa.ui_apple.notify.desktop") as desktop:
+            window.update_veil()
+            self.wait_for(lambda: window._ytdlp_update is None)
+        desktop.assert_not_called()
+
+    def test_restart_starts_a_waiting_copy_and_quits(self):
+        from unittest import mock
+
+        from chrysa import updater
+
+        window = self.window
+        seen = {}
+
+        def start(program, arguments, workdir):
+            seen["env"] = os.environ.get(updater.RESTARTED_ENV)
+            seen["command"] = [program, *arguments]
+            return True, 1234
+
+        with mock.patch("chrysa.ui_apple.main_window.QProcess.startDetached", side_effect=start), \
+             mock.patch("chrysa.ui_apple.main_window.QApplication.quit") as quit_app, \
+             mock.patch.object(window, "close") as close:
+            window.restart()
+        self.assertEqual(seen["env"], "1")
+        self.assertIn("chrysa", " ".join(seen["command"]).lower())
+        self.assertIsNone(os.environ.get(updater.RESTARTED_ENV))
+        close.assert_called_once()
+        quit_app.assert_called_once()
 
     def test_offline_update_check_is_silent_and_tried_again_next_launch(self):
         from unittest import mock
@@ -358,7 +460,7 @@ class BrowsingWindow(LibraryCase):
         with mock.patch("chrysa.ui_apple.services.check_for_update", lambda *a, **k: offline):
             window.check_for_updates()
             self.wait_for(lambda: window._update_check is None)
-        self.assertEqual(window.sidebar.status.text(), "")
+        self.assertEqual(window.top_bar.status.text(), "")
         self.assertIsNone(library.setting(updater.LAST_CHECK_SETTING), "an unanswered check must not use up the day")
 
     def test_season_names(self):

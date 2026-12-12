@@ -4,47 +4,26 @@ All of this is in `chrysa/ui_apple` (the active design). The legacy `chrysa/ui` 
 
 ## The destination control
 
-`DestinationControl` (`ui_apple/toggle.py`) extends the existing two-way segmented control's visual
-language to any number of segments. It has the same 32 px track, the same tint (`TEXT` at 9 %), the same
-radii (`RADIUS_S + 2` outside, −2 for the thumb), the same thumb colours (`#636366` dark / white light)
-and the same type (`bodyEmphasis`, 14 px semibold).
+The Signature shell uses three equal segments in the order SOMNIUM, Veil and Chrysa. An animated
+Champagne hairline and changing text emphasis mark the active segment. Left and Right move between
+segments, Home and End jump to either end, and Space or Enter advances. Ctrl+1 through Ctrl+3 open
+the three destinations. Ctrl+D switches between Veil and Chrysa.
 
-* Equal segment widths: the widest label + 18 px each side. With *SOMNIUM* that makes the whole control
-  ~330 px.
-* All-caps labels get +0.6 px tracking (capitals read cramped at default spacing). The text itself is
-  exactly `SOMNIUM`, `Veil`, `Chrysa`.
-* The thumb glides with OutCubic. Duration grows with distance (170 ms + 70 ms per segment, max 300 ms),
-  so one-step and two-step moves feel like the same speed. It always starts from wherever the thumb is,
-  so a click mid-slide simply turns it around. Re-selecting the destination it is already heading to
-  does nothing.
-* Each label cross-fades from muted to full text colour as the thumb arrives under it, instead of
-  snapping when the selection changes.
-* Hover tints the segment under the pointer (5 %) and lifts its label. Press tints it 9 %, or sinks the
-  thumb by 1 px if you press the selected segment. It responds on press, like the original.
-* Keyboard: Left/Right, Home/End, Space/Enter cycles. The focus ring appears only for keyboard focus.
-* Shortcuts: `Ctrl+1` SOMNIUM, `Ctrl+2` Veil, `Ctrl+3` Chrysa (not during playback); `Ctrl+D` still
-  flips Veil ↔ Chrysa.
+## Cinematic Atelier
 
-## SOMNIUM
-
-A screening room: a dark canvas in every theme (the theme's own background deepened by 55 % in dark
-themes, `#101012` in light ones), white type at measured opacities, the app's own buttons. No gradients
-as decoration, no glow, no badges, no "AI" vocabulary. Colour comes from the frames.
+Graphite and silver give Somnium a cooler canvas within the [Signature design system](../SIGNATURE_DESIGN_SYSTEM.md).
+The command row holds the dialogue and visual scene search modes. Frames supply the rest of the colour.
 
 ### Overview
 
-* **Hero.** Full-bleed, 62 % of the height (380–640 px). It shows the most appealing spoiler-safe frame
-  of up to five titles (at most one per show), using the 1920 px rendering when available, cross-fading
-  every 9 s (700 ms, InOutSine). The grade darkens the left side under the type, the top under the status
-  line, and the bottom into the canvas so the hero dissolves into the page. Type: kicker *FROM YOUR
-  ARCHIVE* (11 px bold, 1.6 px tracking), title 44 px bold (shrinks to fit half the width), then
-  `S1:E3 · Title · 12:34` or `Movie · 2006 · 1:21:24`. Actions: **Play from 1:21:24** (the app's
-  primary pill) and **Open in Chrysa** (the existing ghost button). The status line (top left) and
-  *Analysis Settings* (top right) sit quietly in the hero's crown. The timer stops while the page is
-  hidden, so nothing repaints behind other destinations.
+* **Reference monitor.** A compact study preview sits alongside the recent-title contact sheet.
+  It uses the best available spoiler-safe archive frame, an editorial title and a timecode. **Play
+  from** and **Open in Chrysa** keep the existing actions. Analysis settings sit beside the search
+  controls. Rotation runs only while visible and stops under reduced motion.
 * **Recently studied.** A contact sheet of titles, the best spoiler-safe frame of each, with the title
-  and a detail line under it. Click opens the title's sheet; right-click offers *Show Frames*, *Open in
-  Chrysa* and *Analyse Again*.
+  and a detail line under it. Click opens the title's sheet. Tab and arrow keys navigate frames.
+  Enter activates a frame, and Shift+F10 or right-click opens the context menu with *Show Frames*,
+  *Open in Chrysa* and *Analyse Again*.
 * **Moments.** A tight contact sheet (6 px gutters) of the best frames across the library: at most 2 per
   title and 3 per show, 30 in all. Title and timecode fade in on hover. Click plays from that moment;
   right-click offers *Play from…*, *Show All Frames of This Title*, *Open in Chrysa*.
@@ -81,12 +60,12 @@ No placeholder content is shown in any state: an empty section is hidden, not fi
 
 ## Settings ▸ Somnium
 
-From *More ▸ Somnium Settings…* or *Analysis Settings* on the destination: the on/off switch, background
+From *Settings ▸ Somnium Settings…* or *Analysis Settings* on the destination, the dialog groups controls under Preferences, Queue and storage, and Engine and models. These include the on/off switch, background
 analysis mode (with an explanation of each), spoiler protection, the analysis queue (state and the
 reason for failures; *Analyse Again*, *Analyse Everything Again*), storage used and *Clear Somnium
 Cache…*, and the engine (installed path, running version and pid, HDR tone-mapping availability,
-database path, *Build Analysis Engine*). Model, GPU, transcription and preview settings are not shown
-because those features do not exist yet.
+database path, *Build Analysis Engine*), explicit CPU model installation, preview duration and cache
+budget, resume and replay lengths, CPU and idle thresholds, and local preference reset.
 
 ## Cross-destination behaviour
 
@@ -95,5 +74,9 @@ because those features do not exist yet.
   intact. Progress is saved as for any playback.
 * *Open in Chrysa* switches destination and opens the existing movie or show page (an episode opens its
   show).
-* Not yet: entry points from Chrysa's detail pages into SOMNIUM (Explore Scenes, Find Similar…). They
-  arrive with the features they open (Phase 2+).
+* **Scene Explorer** opens from movie details, the film button on an episode row or a Somnium title
+  sheet. It displays chronological visual sequences, with a switch for individual shots. Tiles show
+  their time range, duration and a subtitle excerpt when available. Clicking a tile starts playback
+  at its beginning. *Show Later Moments* overrides the spoiler limit for the current visit.
+* Once a title's timeline has been indexed, scrubbing displays a cached image at or before the cursor.
+  When no sample is nearby, the slider shows the target time.

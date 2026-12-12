@@ -195,6 +195,21 @@ class DownloadView(unittest.TestCase):
         QTest.keyClick(self.page.results, Qt.Key.Key_D)
         self.assertEqual(self.started, [RESULTS[1].target_url])
 
+    def test_title_sort_preserves_selection_and_original_ranked_order(self):
+        self.page.set_results(list(reversed(RESULTS)))
+        original_selection = self.page.results.current_result()
+        self.assertIs(original_selection, RESULTS[1])
+
+        self.page.sort.setCurrentIndex(1)
+        self.assertIs(self.page.results.current_result(), original_selection)
+        self.assertEqual(self.page.results.currentRow(), 1)
+        self.page.result_download.click()
+        self.assertEqual(self.started, [original_selection.target_url])
+
+        self.page.sort.setCurrentIndex(0)
+        self.assertEqual(self.page.results.currentRow(), 0)
+        self.assertIs(self.page.results.current_result(), original_selection)
+
     def test_results_paint(self):
         self.page.set_results(RESULTS)
         self.assertFalse(self.page.grab().isNull())  # runs the delegate's paint code

@@ -1,4 +1,4 @@
-"""Daily update check and self-update, for installs made with ``git clone``.
+"""Update check at every launch and self-update, for installs made with ``git clone``; and keeping Veil's yt-dlp current.
 
 Chrysa's code lives in a git checkout, and everything the user owns (library database,
 watch history, thumbnails, downloaded details) lives in ``~/.local/share/chrysa``, so updating
@@ -9,7 +9,10 @@ The update only ever *fast-forwards*. It is refused, with an explanation, when f
 checkout were edited or local commits exist, so it can never overwrite someone's changes. A copy
 without git (a ZIP download) cannot update itself; it is told that a newer version exists.
 
-This is one of the few places Chrysa uses the network: one ``git fetch`` per day.
+Chrysa looks once per launch, in the background, and asks before installing (``apply=False`` first, then
+``apply=True`` when the user agrees). yt-dlp, the engine behind Veil's Paste Link, is a separate checkout next
+to the Chrysa folder: :func:`update_ytdlp` moves it to yt-dlp's newest release without asking, since sites
+change faster than people update. Both only ever touch a checkout that has no local edits.
 """
 
 from __future__ import annotations
@@ -18,6 +21,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import time
 import urllib.error
 import urllib.request
@@ -34,6 +38,8 @@ CHECK_INTERVAL = 24 * 3600  # seconds between automatic checks
 LAST_CHECK_SETTING = "update.last_check"
 AUTO_SETTING = "update.auto"
 DISABLE_ENV = "CHRYSA_NO_UPDATE_CHECK"  # set to 1 to switch the automatic check off (used by the tests)
+RESTARTED_ENV = "CHRYSA_RESTARTED"  # set on the copy started after an update: it waits for the old one to quit
+YTDLP_REPO = "https://github.com/yt-dlp/yt-dlp.git"
 
 CURRENT, UPDATED, AVAILABLE, BLOCKED, OFFLINE, FAILED = "current", "updated", "available", "blocked", "offline", "failed"
 
@@ -47,6 +53,7 @@ class UpdateResult:
     message: str
     old_version: str = __version__
     new_version: str | None = None
+    installable: bool = True  # False for a copy without git: it can only be downloaded again
 
     @property
     def reached_github(self) -> bool:
@@ -160,7 +167,7 @@ def _check_copy(fetch_text: Callable[[str], str], current_version: str) -> Updat
             AVAILABLE,
             f"Chrysa {latest} is available. This copy was not installed with git, so it cannot update itself: "
             f"get it from {REPO_URL} (git clone makes later updates automatic).",
-            current_version, latest,
+            current_version, latest, installable=False,
         )
     return UpdateResult(CURRENT, "Chrysa is up to date.", current_version, latest)
 
@@ -185,11 +192,6 @@ def _update_checkout(apply: bool, root: Path, should_stop: StopFn, git: GitFn, c
     shown = run("show", f"{target}:chrysa/__init__.py")
     new_version = version_in(shown.stdout) if shown.returncode == 0 else None
     label = f"Chrysa {new_version}" if new_version and new_version != current_version else "A newer Chrysa"
-    if not apply:
-        return UpdateResult(
-            AVAILABLE, f"{label} is available ({behind} new changes). Switch on More > Update Automatically, "
-            "or run `git pull`, to install it.", current_version, new_version,
-        )
     if ahead:
         return UpdateResult(
             BLOCKED, f"{label} is available, but this copy has {ahead} local commit(s), so it was not updated "
@@ -201,11 +203,124 @@ def _update_checkout(apply: bool, root: Path, should_stop: StopFn, git: GitFn, c
             BLOCKED, f"{label} is available, but files in the Chrysa folder were edited, so it was not updated "
             "automatically. Commit or stash your changes, then run `git pull`.", current_version, new_version,
         )
+    if not apply:
+        return UpdateResult(
+            AVAILABLE, f"{label} is available ({behind} new change{'s' if behind != 1 else ''}).",
+            current_version, new_version,
+        )
+    before = run("rev-parse", "HEAD").stdout.strip()
     merged = git(root, "merge", "--ff-only", target, timeout=120.0)  # never interrupted half-way
     if merged.returncode != 0:
         detail = (merged.stderr or merged.stdout).strip().splitlines()[-1:] or ["unknown error"]
         return UpdateResult(FAILED, f"Update failed: {detail[0]}", current_version, new_version)
+    changed = run("diff", "--name-only", before, "HEAD").stdout.split()
+    if "requirements.txt" in changed:  # the Windows shortcut starts Chrysa without run.sh, so do its pip step here
+        _install_requirements(root)
     return UpdateResult(
         UPDATED, f"{label} was installed ({behind} change{'s' if behind != 1 else ''}). "
         "Restart Chrysa to start using it.", current_version, new_version,
     )
+
+
+def _install_requirements(root: Path) -> None:
+    """Bring the virtual environment up to the updated requirements.txt (best effort; run.sh retries)."""
+    try:
+        subprocess.run([sys.executable, "-m", "pip", "install", "--quiet", "--disable-pip-version-check",
+                        "-r", str(root / "requirements.txt")], capture_output=True, timeout=900,
+                       creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+
+def restart_command(root: Path = APP_ROOT) -> list[str]:
+    """How to start Chrysa again after an update: through run.sh where it can run (it refreshes the virtual
+    environment and rebuilds Somnium's engine), otherwise the same Python without a console window."""
+    if sys.platform != "win32" and (root / "run.sh").is_file():
+        return ["bash", str(root / "run.sh"), "--skip-system-deps"]
+    python = Path(sys.executable)
+    windowless = python.with_name("pythonw.exe")
+    return [str(windowless if windowless.is_file() else python), "-m", "chrysa"]
+
+
+# --------------------------------------------------------------------------- yt-dlp
+
+_RELEASE_TAG = re.compile(r"^\d{4}\.\d{2}\.\d{2}(?:\.\d+)?$")
+
+
+def ytdlp_version(root: Path) -> str | None:
+    try:
+        return version_in((root / "yt_dlp" / "version.py").read_text(encoding="utf-8"))
+    except OSError:
+        return None
+
+
+def _release_day(tag: str) -> str:
+    return "-".join(tag.split(".")[:3])  # 2026.12.06(.1) -> 2026-12-06
+
+
+def update_ytdlp(
+    root: Path | None, default_dir: Path | None = None, should_stop: StopFn = lambda: False, git: GitFn = run_git,
+) -> UpdateResult:
+    """Keep Veil's yt-dlp checkout on yt-dlp's newest release. Never raises.
+
+    *root* is the checkout in use (None when there is none; then a fresh copy is cloned into *default_dir*).
+    A checkout already at or past the newest release (a ``master`` clone newer than it) is left alone, and
+    one with local edits is never touched.
+    """
+    def run(where: Path, *args: str, timeout: float = 60.0):
+        return git(where, *args, timeout=timeout, should_stop=should_stop)
+
+    try:
+        if root is None:
+            if default_dir is None or default_dir.exists():
+                return UpdateResult(FAILED, "yt-dlp is missing and there is nowhere to put it.", "", None)
+            tags = _release_tags(run, default_dir.parent, YTDLP_REPO)
+            branch = ["--branch", tags[-1]] if tags else []
+            cloned = run(default_dir.parent, "clone", "--quiet", "--depth", "1", *branch, YTDLP_REPO,
+                         str(default_dir), timeout=300.0)
+            if cloned.returncode != 0:
+                return UpdateResult(OFFLINE, "Could not download yt-dlp.", "", None)
+            new = ytdlp_version(default_dir)
+            return UpdateResult(UPDATED, f"yt-dlp {new or ''} was installed for Paste Link.".replace("  ", " "), "", new)
+
+        old = ytdlp_version(root) or ""
+        if not (root / ".git").exists():
+            return UpdateResult(BLOCKED, f"yt-dlp at {root} is not a git checkout, so it is not updated.", old)
+        tags = _release_tags(run, root, "origin")
+        if not tags:
+            return UpdateResult(OFFLINE, "Could not reach GitHub to check yt-dlp.", old)
+        latest = tags[-1]
+        stamp = run(root, "log", "-1", "--format=%cs").stdout.strip()  # committer date, YYYY-MM-DD
+        if stamp and stamp >= _release_day(latest):
+            return UpdateResult(CURRENT, f"yt-dlp {old} is current.", old)
+        if run(root, "status", "--porcelain", "--untracked-files=no").stdout.strip():
+            return UpdateResult(BLOCKED, f"yt-dlp {latest} is out, but files in {root} were edited, so it was "
+                                "not updated.", old, latest)
+        shallow = run(root, "rev-parse", "--is-shallow-repository").stdout.strip() == "true"
+        depth = ["--depth", "1"] if shallow else []  # a full clone stays full, so it can fast-forward
+        fetched = run(root, "fetch", "--quiet", *depth, "origin", f"refs/tags/{latest}:refs/tags/{latest}",
+                      timeout=300.0)
+        if fetched.returncode != 0:
+            return UpdateResult(OFFLINE, "Could not download the new yt-dlp.", old, latest)
+        on_branch = run(root, "symbolic-ref", "--quiet", "HEAD").returncode == 0
+        moved = run(root, "merge", "--ff-only", "--quiet", latest, timeout=120.0) if on_branch else None
+        if moved is None or moved.returncode != 0:  # a shallow or detached checkout: go straight to the release
+            moved = run(root, "checkout", "--quiet", "--detach", latest, timeout=120.0)
+        if moved.returncode != 0:
+            detail = (moved.stderr or moved.stdout).strip().splitlines()[-1:] or ["unknown error"]
+            return UpdateResult(FAILED, f"yt-dlp update failed: {detail[0]}", old, latest)
+        new = ytdlp_version(root) or latest
+        return UpdateResult(UPDATED, f"yt-dlp was updated from {old or 'an older version'} to {new}.", old, new)
+    except FileNotFoundError:
+        return UpdateResult(FAILED, "Could not find git, so yt-dlp cannot be updated.", "")
+    except Exception as error:
+        return _unreachable(error, "")
+
+
+def _release_tags(run, where: Path, remote: str) -> list[str]:
+    """yt-dlp's release tags (``2026.12.06``), oldest first; empty when the remote cannot be reached."""
+    listed = run(where, "ls-remote", "--tags", "--refs", remote)
+    if listed.returncode != 0:
+        return []
+    tags = [line.rsplit("/", 1)[-1] for line in listed.stdout.splitlines()]
+    return sorted((tag for tag in tags if _RELEASE_TAG.match(tag)), key=parse_version)

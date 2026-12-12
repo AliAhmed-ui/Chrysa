@@ -23,3 +23,7 @@ android/local.properties
 
 # Somnium's native worker build (run.sh builds it)
 native/somnium-worker/build/
+
+# Private notes and source artwork kept out of the public repo
+featureexpansion.txt
+/Icon.png

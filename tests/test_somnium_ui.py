@@ -10,7 +10,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 from tests.helpers import MB, LibraryCase, make_tree  # noqa: E402
 
 try:
-    from PyQt6.QtCore import QEvent, QEventLoop, Qt, QTimer
+    from PyQt6.QtCore import QEvent, QEventLoop, QPoint, Qt, QTimer
     from PyQt6.QtGui import QColor, QFontMetrics, QImage, QKeyEvent, QShortcut
     from PyQt6.QtTest import QTest
     from PyQt6.QtWidgets import QApplication
@@ -81,7 +81,7 @@ class Control(QtCase):
             label = control.label(i)
             advance = QFontMetrics(control._font(label)).horizontalAdvance(label)
             self.assertLessEqual(advance + 24, control._cell(i).width(), label)  # at least 12 px either side
-        self.assertEqual(control.sizeHint().height(), 32)
+        self.assertLessEqual(control.sizeHint().height(), 40)
         self.assertLess(control.sizeHint().width(), 420)  # restrained, not a banner
 
     def test_keyboard_and_signals(self):
@@ -136,10 +136,12 @@ class Navigation(QtCase):
 
     def test_clicking_each_segment(self):
         window, control = self.window, self.window.mode_switch.toggle
-        for index, page in ((0, window.somnium_page), (1, window.download_page), (2, window.browser)):
+        destinations = (window.somnium_page, window.download_page, window.browser)
+        for index, page in enumerate(destinations):
             QTest.mousePress(control, Qt.MouseButton.LeftButton, pos=control._cell(index).center().toPoint())
             QTest.mouseRelease(control, Qt.MouseButton.LeftButton, pos=control._cell(index).center().toPoint())
             self.assertIs(window.root.currentWidget(), page)
+            self.assertTrue(page.isVisible())
 
     def test_shortcuts_for_each_destination(self):
         keys = {s.key().toString() for s in self.window.findChildren(QShortcut)}
@@ -147,7 +149,7 @@ class Navigation(QtCase):
 
     def test_each_destination_keeps_its_state(self):
         window = self.window
-        window.sidebar.search.setText("heat")
+        window.top_bar.search.setText("heat")
         self.wait_for(lambda: window.pages.currentWidget() is window.search_page)
         scroll = window.search_page.verticalScrollBar()
         window.show_destination("veil")
@@ -155,7 +157,7 @@ class Navigation(QtCase):
         window.show_destination("somnium")
         window.show_destination("chrysa")
         self.assertIs(window.pages.currentWidget(), window.search_page)
-        self.assertEqual(window.sidebar.search.text(), "heat")
+        self.assertEqual(window.top_bar.search.text(), "heat")
         self.assertEqual(scroll.value(), window.search_page.verticalScrollBar().value())
         window.show_destination("veil")
         self.assertEqual(window.download_page.search_box.text(), "dune 2021")
@@ -197,7 +199,7 @@ class Navigation(QtCase):
             window.play_at(heat.id, 4242.5)
             self.assertIs(window.root.currentWidget(), window.player)
             self.assertEqual(play.call_args.args[2], 4242.5)
-            self.assertFalse(window.mode_bar.isVisible())
+            self.assertFalse(window.top_bar.isVisible())
             playing.assert_called_with(True)
             window._player_closed()
             playing.assert_called_with(False)
@@ -308,6 +310,106 @@ class Destination(QtCase):
         page.reload()
         self.assertIn(8000.0, [s.time for s in page.overview.hero.slides()])
 
+    def test_scene_explorer_from_movie_details_plays_the_selected_shot_and_hides_spoilers(self):
+        from chrysa.somnium.dialogue import Cue
+
+        window = self.make_window()
+        heat = self.study(window, "Heat", (3.0, 2500.0, 8000.0))
+        store = window.somnium.store
+        asset = store.item(heat.id).asset_id
+        store.record_shots(asset, 1, {"shots": [
+            {"s": start, "e": end, "k": kind, "g": "88" * 64}
+            for start, end, kind in ((0, 8, "start"), (8, 16, "cut"), (16, 5000, "fade"), (5000, 10000, "cut"))
+        ]})
+        store.replace_track(asset, "embedded", "2", "eng", "", [
+            Cue(2, 3, "First line"), Cue(3499, 3501, "Across the limit"), Cue(5001, 5003, "Late line")
+        ], 1)
+        window.open_in_chrysa(heat.id)
+        window.movie_page.explore.click()
+        page = window.somnium_page
+        view = page.scene_view
+        self.assertIs(page.views.currentWidget(), view)
+        entries = view.sheet.entries()
+        self.assertEqual(len(entries), 2)
+        self.assertEqual([entry.payload[1] for entry in entries], [0, 16])
+        self.assertEqual(entries[0].detail, "First line")
+        self.assertNotIn("Across the limit", entries[1].detail)
+        self.assertTrue(view.reveal_button.isVisible())
+        view.shots.click()
+        self.assertEqual(len(view.sheet.entries()), 3)
+        with mock.patch.object(window, "play_at") as play:
+            view.sheet.activated.emit(view.sheet.entries()[1].payload)
+            play.assert_called_once_with(heat.id, 8)
+        view.reveal_button.click()
+        self.assertEqual(view.sheet.entries()[-1].detail, "Late line")
+        page.back()
+        self.assertEqual(window.destination(), "chrysa")
+        self.assertIs(window.pages.currentWidget(), window.movie_page)
+
+    def test_scrub_bar_uses_the_cached_frame_at_or_before_the_cursor(self):
+        window = self.make_window()
+        heat = self.study(window, "Heat", (2.0, 6.0))
+        store = window.somnium.store
+        frames = store.frames_for(heat.id)
+        store.record_timeline(store.item(heat.id).asset_id, 1, {"interval": 2, "samples": [
+            {"t": frame.time, "path": frame.path, "q": frame.appeal} for frame in frames
+        ]})
+        slider = window.player._seek
+        window.root.setCurrentWidget(window.player)
+        window.player._show_chrome(True, animate=False)
+        slider.set_timeline(window.somnium.timeline_for(heat.id))
+        slider.set_maximum(20)
+        x = lambda t: round(8 + t / 20 * (slider.width() - 16))
+        QTest.mouseMove(slider, QPoint(x(5), 10))
+        self.wait_for(lambda: slider._preview._path == frames[0].path)
+        self.assertTrue(slider._preview.isVisible())
+        QTest.mouseMove(slider, QPoint(x(16), 10))
+        self.assertFalse(slider._preview.isVisible())
+
+    def test_dialogue_search_lists_lines_highlights_and_plays_from_the_lead_in(self):
+        from chrysa.somnium import dialogue as dl
+        window = self.make_window()
+        heat = self.study(window, "Heat", (600.0, 2400.0))
+        store = window.somnium.store
+        asset = store.item(heat.id).asset_id
+        store.replace_track(asset, "embedded", "2", "eng", "", dl.parse(
+            b"1\n00:10:00,000 --> 00:10:02,000\nFor me, the action is the juice.\n\n"
+            b"2\n02:30:00,000 --> 02:30:02,000\nA late line about the juice.\n"), dl.VERSION)
+        window.show_destination("somnium")
+        page = window.somnium_page
+        page.reload()
+        self.assertTrue(page.search.isVisible())
+        page.search.setText("the jui")
+        self.wait_for(lambda: page.views.currentWidget() is page.dialogue_view)
+        view = page.dialogue_view
+        self.assertEqual(len(view.findChildren(type(view.first))), 1)
+        self.assertIn("1 line from later in unfinished titles hidden", view.note.text())  # spoiler protection
+        self.assertIn("<b>the</b> <b>juice</b>", view.first.findChildren(type(view.note))[0].text())
+        with mock.patch.object(window, "play_at") as play:
+            page.search.returnPressed.emit()
+            play.assert_called_once_with(heat.id, 600.0 - 3.0)  # the default three-second lead-in
+        self.library.set_setting("somnium_dialogue_lead_in", "8")
+        with mock.patch.object(window, "play_at") as play:
+            view.first.click()
+            play.assert_called_once_with(heat.id, 592.0)
+        window.somnium_page.reload()  # new frames arriving must not throw the results away
+        self.assertIs(page.views.currentWidget(), page.dialogue_view)
+        page.back()
+        self.assertEqual(page.search.text(), "")
+        self.assertIs(page.views.currentWidget(), page.overview)
+
+    def test_dialogue_search_says_so_when_nothing_is_indexed_or_matches(self):
+        window = self.make_window()
+        self.study(window, "Heat", (600.0,))
+        window.show_destination("somnium")
+        page = window.somnium_page
+        page.reload()
+        page.search.setText("anything")
+        self.wait_for(lambda: page.views.currentWidget() is page.dialogue_view)
+        self.assertIn("still being read", page.dialogue_view.note.text())
+        page.search.setText("")
+        self.wait_for(lambda: page.views.currentWidget() is page.overview)
+
     def test_title_sheet_hides_later_frames_until_asked(self):
         window = self.make_window()
         heat = self.study(window, "Heat", (600.0, 2400.0, 8000.0))
@@ -335,7 +437,7 @@ class Destination(QtCase):
         (data / "somnium.db").write_bytes(b"this is not a database" * 100)
         window = self.make_window()
         self.assertIs(window.root.currentWidget(), window.browser)
-        self.assertTrue(window.movies_page._grid.cards())
+        self.assertTrue(window.home.collection_grids["movies"].cards())
         window.show_destination("somnium")
         self.assertEqual(window.somnium_page.state.kind, "unavailable")
         window.show_destination("veil")

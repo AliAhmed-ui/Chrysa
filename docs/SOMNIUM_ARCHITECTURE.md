@@ -187,6 +187,16 @@ non-blocking.
 
 ## Where later phases attach
 
+The worker now also advertises `shots`, `timeline` and `audio` through its versioned ready message.
+FFmpeg subprocesses pause with the active native job and resume without consuming timeout while
+suspended. The coordinator runs subtitle extraction, optional CLIP inference, requested Whisper
+transcription and Cinematic DNA as separate recoverable stages. Model subprocesses unload on exit.
+
+Timeline thumbnails, previews, generated subtitle files and model-dependent indexes remain
+regenerable. The cache manager can reclaim assets that have left the Library. Personal favourite
+moments, viewing sessions and recommendation feedback live in separate tables and survive cache
+clearing.
+
 * New stages are added to the worker (`stages` in `ready`, a function per stage, a version constant) and
   to `engine.STAGES`. The queue, checkpoints, versions and failure handling need no changes.
 * Phase 2 dialogue indexing adds an FTS5 table in `somnium.db`. The probe already records which

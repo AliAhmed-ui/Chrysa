@@ -8,10 +8,11 @@ import tempfile
 import unittest
 from pathlib import Path
 
-# The windows built by the UI tests must never ask GitHub for updates, nor start Somnium's analysis
+# The windows built by the UI tests must never ask GitHub for updates or the web for posters, nor start Somnium's analysis
 # worker (the Somnium tests start their own engines where they need one).
 os.environ.setdefault("CHRYSA_NO_UPDATE_CHECK", "1")
 os.environ.setdefault("CHRYSA_SOMNIUM_NO_ENGINE", "1")
+os.environ.setdefault("CHRYSA_NO_POSTER_FETCH", "1")  # windows never look posters up online
 
 from chrysa import library as library_module
 from chrysa import naming

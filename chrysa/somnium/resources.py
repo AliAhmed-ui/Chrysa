@@ -17,9 +17,12 @@ be clearly over for longer before analysis continues, so a brief spike never sta
 from __future__ import annotations
 
 import os
+import shutil
+import subprocess
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from pathlib import Path
 
 
 @dataclass(slots=True)
@@ -32,6 +35,8 @@ class Snapshot:
     temperature: float | None = None      # hottest CPU sensor, °C
     idle_seconds: float | None = None     # since the last keyboard/mouse input
     playing: bool = False                 # Chrysa is playing a video
+    gpu_busy: float | None = None
+    vram_available: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -100,9 +105,12 @@ class Policy:
     """Turns snapshots into decisions for one analysis mode. Keep one instance; it remembers (hysteresis)."""
 
     mode: str = "automatic"
+    idle_override: int = 0  # seconds; 0 keeps the chosen mode's defaults
+    cpu_override: float = 0.0
     latches: dict[str, Latch] = field(default_factory=lambda: {
         "playback": Latch(0.0, 20.0),   # stop at once; resume a little after the player closes
         "busy": Latch(8.0, 30.0),
+        "graphics": Latch(10.0, 30.0),
         "memory": Latch(0.0, 20.0),
         "heat": Latch(5.0, 60.0),
         "battery": Latch(0.0, 60.0),
@@ -145,16 +153,23 @@ class Policy:
         if self.latches["battery"].update(low, ok, now):
             hold.append(("battery", "Paused on battery"))
 
-        if limits.cpu_high is not None and snap.cpu_busy is not None:
-            if self.latches["busy"].update(snap.cpu_busy >= limits.cpu_high, snap.cpu_busy <= limits.cpu_low, now):
+        cpu_high = self.cpu_override or limits.cpu_high
+        cpu_low = min(limits.cpu_low, self.cpu_override * 0.65) if self.cpu_override and limits.cpu_low else (
+            self.cpu_override * 0.65 if self.cpu_override else limits.cpu_low
+        )
+        if cpu_high is not None and snap.cpu_busy is not None:
+            if self.latches["busy"].update(snap.cpu_busy >= cpu_high, snap.cpu_busy <= cpu_low, now):
                 hold.append(("busy", "Waiting while the computer is busy"))
+        if snap.gpu_busy is not None:
+            if self.latches["graphics"].update(snap.gpu_busy >= 0.85, snap.gpu_busy <= 0.55, now):
+                hold.append(("graphics", "Waiting while graphics are busy"))
 
-        away = snap.idle_seconds is not None and snap.idle_seconds >= 120
+        away = snap.idle_seconds is not None and snap.idle_seconds >= (self.idle_override or 120)
         if limits.need_idle is not None:
             if snap.idle_seconds is None:  # cannot tell: only when the machine is nearly quiet
                 present = snap.cpu_busy is None or snap.cpu_busy > 0.15
             else:
-                present = snap.idle_seconds < limits.need_idle
+                present = snap.idle_seconds < (self.idle_override or limits.need_idle)
             if self.latches["away"].update(present, not present, now):
                 hold.append(("away", "Waiting until you step away"))
         if self.mode == "automatic" and on_battery and not away and not hold:
@@ -180,6 +195,8 @@ class SystemProbe:
         self._hwmon = _find_cpu_temperature()
         self._supplies = _find_supplies()
         self._power: tuple[float, tuple[bool | None, float | None]] | None = None
+        self._nvidia = shutil.which("nvidia-smi")
+        self._gpu: tuple[float, tuple[float | None, int | None]] = (0.0, (None, None))
 
     def snapshot(self, playing: bool, own_cpu_seconds: float | None = None) -> Snapshot:
         now = time.time()
@@ -190,6 +207,9 @@ class SystemProbe:
             self._power = (now, _power(supplies=self._supplies))
         snap.on_ac, snap.battery = self._power[1]
         snap.temperature = _read_temperature(self._hwmon)
+        if not playing and now - self._gpu[0] >= 15.0:
+            self._gpu = now, _graphics(self._nvidia)
+        snap.gpu_busy, snap.vram_available = self._gpu[1]
         try:
             snap.idle_seconds = self._idle() if self._idle else None
         except Exception:
@@ -216,6 +236,30 @@ class SystemProbe:
         if own_cpu_seconds is not None and own_previous is not None and own_cpu_seconds >= own_previous:
             busy -= own_cpu_seconds - own_previous  # our own analysis is not "the computer is busy"
         return max(0.0, min(1.0, busy / elapsed))
+
+
+def _graphics(nvidia: str | None) -> tuple[float | None, int | None]:
+    readings = []
+    for gpu in Path("/sys/class/drm").glob("card*/device"):
+        busy = _read(str(gpu / "gpu_busy_percent"))
+        if busy and busy.isdecimal():
+            total = _read(str(gpu / "mem_info_vram_total"))
+            used = _read(str(gpu / "mem_info_vram_used"))
+            free = max(0, int(total) - int(used)) if total and used and total.isdecimal() and used.isdecimal() else None
+            readings.append((int(busy) / 100, free))
+    devices = list(Path("/proc/driver/nvidia/gpus").glob("*"))
+    active = any(_read(f"/sys/bus/pci/devices/{device.name}/power/runtime_status") in ("active", "unsupported", None)
+                 for device in devices)
+    if nvidia and active:
+        try:
+            result = subprocess.run([nvidia, "--query-gpu=utilization.gpu,memory.free", "--format=csv,noheader,nounits"],
+                                    timeout=0.45, capture_output=True, text=True, check=True)
+            for line in result.stdout.splitlines():
+                usage, free = (int(value) for value in line.split(","))
+                readings.append((usage / 100, free << 20))
+        except (OSError, ValueError, subprocess.SubprocessError):
+            pass
+    return max(readings, key=lambda item: item[0], default=(None, None))
 
 
 def _mem_available() -> int | None:

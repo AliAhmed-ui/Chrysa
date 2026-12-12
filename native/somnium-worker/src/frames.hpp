@@ -21,6 +21,9 @@
 namespace somnium {
 
 inline constexpr int kFramesVersion = 1;
+inline constexpr const char* kToneMap =
+    "zscale=t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,tonemap=tonemap=hable:desat=0,"
+    "zscale=t=bt709:m=bt709:r=tv,format=yuv420p,";
 
 struct Candidate {
     int index = 0;
@@ -34,6 +37,7 @@ struct Candidate {
 };
 
 struct FramesOptions {
+    const std::atomic<bool>* pause = nullptr;
     int frame_count = 12;     // how many to keep at most
     int candidates = 36;      // how many to look at
     int analysis_width = 384; // decode size for measuring

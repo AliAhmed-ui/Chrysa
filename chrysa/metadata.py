@@ -1,7 +1,7 @@
 """Fetch plots, ratings and artwork for the Details pages from free, keyless web services.
 
-Nothing here runs unless the user presses *Fetch Details*; the library itself works
-offline. TV shows and episodes come from TVMaze (summaries, ratings, air dates, posters,
+Nothing here runs unless the user presses *Fetch Details*, except the poster lookup that
+:mod:`chrysa.posters` makes for titles Veil downloads; the library itself works offline. TV shows and episodes come from TVMaze (summaries, ratings, air dates, posters,
 backdrops, episode stills); movies come from Wikipedia (the article's opening paragraph and
 its poster). No account or API key is involved and only titles are sent. Images are
 downloaded into ``Paths.metadata`` so the detail views never touch the network.
@@ -164,6 +164,23 @@ def best_film(pages: list[dict], title: str, year: int | None) -> str | None:
     return None
 
 
+def _article_image(article: Any) -> str | None:
+    return (article.get("originalimage") or article.get("thumbnail") or {}).get("source")
+
+
+def find_poster(kind: str, title: str, year: int | None, get: JsonGet = get_json) -> str | None:
+    """The web address of the poster of a show (TVMaze) or a movie (Wikipedia), or None if neither has one."""
+    if kind == "show":
+        found = best_show(get(f"{TVMAZE}/search/shows", {"q": title}), year)
+        return _picture(found.get("image")) if found else None
+    query = f"{title} {year} film" if year else f"{title} film"
+    key = best_film((get(WIKIPEDIA_SEARCH, {"q": query, "limit": "6"}) or {}).get("pages", []), title, year)
+    article = get(WIKIPEDIA_SUMMARY + urllib.parse.quote(key, safe="()_,'"), {}) if key else None
+    if not article or article.get("type") == "disambiguation":
+        return None
+    return _article_image(article)
+
+
 # ------------------------------------------------------------------------ fetching
 
 
@@ -196,7 +213,8 @@ class _Fetcher:
             if found is None:
                 self.summary.not_found += 1
                 self.log("WARN", f"{show.title}: not found on TVMaze.")
-                self.library.save_show_details(show.id, Details(fetched_at=time.time()))
+                self.library.save_show_details(show.id, Details(
+                    image_path=stored.image_path if stored else None, fetched_at=time.time()))
                 for episode in self.library.episodes_missing_details(show.id):
                     self.library.save_media_details(episode.id, Details(fetched_at=time.time()))
                 return
@@ -253,9 +271,11 @@ class _Fetcher:
         if not article or article.get("type") == "disambiguation" or not article.get("extract"):
             self.summary.not_found += 1
             self.log("WARN", f"{display_name(media)}: no article found on Wikipedia.")
-            self.library.save_media_details(media.id, Details(fetched_at=time.time()))
+            stored = self.library.media_details(media.id)  # keep a poster found when it was downloaded
+            self.library.save_media_details(media.id, Details(
+                image_path=stored.image_path if stored else None, fetched_at=time.time()))
             return
-        poster = (article.get("originalimage") or article.get("thumbnail") or {}).get("source")
+        poster = _article_image(article)
         self.library.save_media_details(media.id, Details(
             plot=clean_text(article["extract"]),
             image_path=self.image(f"media-{media.id}", poster), fetched_at=time.time(),

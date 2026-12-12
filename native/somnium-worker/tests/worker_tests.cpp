@@ -1,6 +1,7 @@
 // Unit tests for the worker's pure parts. No framework: each CHECK prints the failing line, and the exit
 // code is the number of failures (ctest reads it).
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <random>
@@ -11,6 +12,7 @@
 #include "metrics.hpp"
 #include "probe.hpp"
 #include "sha256.hpp"
+#include "shots.hpp"
 
 namespace {
 
@@ -197,7 +199,73 @@ void test_ffprobe() {
 
 }  // namespace
 
+// A "scene": a coloured two-tone picture with a little grain, so consecutive frames differ slightly.
+Image scene(int kind, unsigned seed) {
+    static const std::uint8_t tones[4][6] = {{200, 60, 40, 30, 30, 90}, {40, 150, 60, 200, 200, 120},
+                                             {30, 40, 200, 220, 160, 30}, {120, 120, 130, 20, 20, 25}};
+    Image image{64, 36, std::vector<std::uint8_t>(64 * 36 * 3)};
+    std::mt19937 rng(seed);
+    std::uniform_int_distribution<int> grain(-4, 4);
+    for (int y = 0; y < 36; ++y)
+        for (int x = 0; x < 64; ++x) {
+            const bool upper = (y < 18) == (x < 40);
+            for (int c = 0; c < 3; ++c)
+                image.rgb[(std::size_t(y) * 64 + x) * 3 + c] = static_cast<std::uint8_t>(
+                    std::clamp(int(tones[kind][(upper ? 0 : 3) + c]) + grain(rng), 0, 255));
+        }
+    return image;
+}
+
+Image blend(const Image& a, const Image& b, double t) {
+    Image out = a;
+    for (std::size_t i = 0; i < out.rgb.size(); ++i) out.rgb[i] = static_cast<std::uint8_t>(a.rgb[i] * (1 - t) + b.rgb[i] * t);
+    return out;
+}
+
+void test_shots() {
+    std::vector<ShotFeature> f;
+    unsigned seed = 1;
+    auto add = [&](const Image& image) { f.push_back(make_feature(image)); };
+    for (int i = 0; i < 18; ++i) add(scene(0, seed++));                                   // 0..17  scene A
+    for (int i = 0; i < 18; ++i) add(scene(1, seed++));                                   // 18..35 hard cut to B
+    const Image from = scene(1, 900), to = scene(2, 901);
+    for (int i = 0; i < 10; ++i) add(blend(from, to, (i + 1) / 11.0));                    // 36..45 dissolve
+    for (int i = 0; i < 14; ++i) add(scene(2, seed++));                                   // 46..59 scene C
+    for (int i = 0; i < 4; ++i) add(solid(64, 36, 0, 0, 0));                              // 60..63 fade through black
+    for (int i = 0; i < 18; ++i) add(scene(3, seed++));                                   // 64..81 scene D
+    add(solid(64, 36, 255, 255, 255));                                                    // 82     a one-frame flash
+    for (int i = 0; i < 10; ++i) add(scene(3, seed++));                                   // 83..92 still D
+
+    const auto found = detect_boundaries(f, ShotParams{});
+    auto near = [&](BoundaryKind kind, int frame, int slack) {
+        for (const auto& b : found)
+            if (b.kind == kind && std::abs(b.frame - frame) <= slack) return true;
+        return false;
+    };
+    CHECK(near(BoundaryKind::Cut, 18, 0));
+    // The synthetic blend of two flat pictures steps unevenly (bins hop), so it may read as cuts; the point is that
+    // the change is found. Real dissolves are scored on real footage (SOMNIUM_ANALYSIS.md).
+    CHECK(std::any_of(found.begin(), found.end(), [](const Boundary& b) { return b.frame >= 36 && b.frame <= 46; }));
+    CHECK(near(BoundaryKind::Fade, 62, 2) || near(BoundaryKind::Cut, 60, 1));  // into black: a cut or a fade
+    CHECK(near(BoundaryKind::Cut, 64, 1) || near(BoundaryKind::Fade, 62, 2));
+    for (const auto& b : found) CHECK(b.frame < 80 || b.frame > 84 || b.kind != BoundaryKind::Cut);  // the flash is not a cut
+    CHECK(found.size() >= 3 && found.size() <= 9);
+
+    // Grain alone never makes a boundary.
+    std::vector<ShotFeature> still;
+    for (int i = 0; i < 60; ++i) still.push_back(make_feature(scene(2, 100 + i)));
+    CHECK(detect_boundaries(still, ShotParams{}).empty());
+    CHECK(detect_boundaries({}, ShotParams{}).empty());
+
+    std::array<double, kShotDim> sum{};
+    sum.fill(0.5);
+    const auto hex = signature_hex(sum, 1);
+    CHECK(hex.size() == 128);
+    CHECK(hex.substr(32, 2) == "80");  // layout values are plain bytes: 0.5 -> 0x80
+}
+
 int main() {
+    test_shots();
     test_json();
     test_sha256();
     test_metrics();

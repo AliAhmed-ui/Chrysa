@@ -19,7 +19,10 @@ import threading
 import time
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
+from pathlib import Path
 
+from . import cinema, clip, dialogue, semantic, transcription
+from .model_runtime import Cancelled
 from . import store as st
 from .resources import Decision, Policy, Snapshot, SystemProbe
 from .store import MediaRef, SomniumStore
@@ -29,7 +32,9 @@ log = logging.getLogger("chrysa.somnium")
 
 # How many representative frames to keep per kind of item, and how many candidates to look at for them.
 FRAME_PLAN = {"movie": (12, 36), "episode": (6, 18), "other": (4, 12)}
-STAGES = ("probe", "frames")
+STAGES = ("probe", "frames", "audio", "shots", "timeline")
+EXPECTED = {"probe": 1, "frames": 1, "audio": 1, "shots": 2, "timeline": 1}
+DIALOGUE = "dialogue"  # runs in Chrysa (ffmpeg + text), not in the worker
 MAX_ATTEMPTS = 3
 HOLD_BEFORE_STOP = 60.0         # seconds on hold before the job is set aside and the worker stopped
 IDLE_BEFORE_STOP = 45.0         # seconds with nothing to do before the worker is stopped
@@ -66,6 +71,18 @@ class Status:
 
 
 @dataclass(slots=True)
+class _LocalTask:
+    ticket: object
+    stage: str
+    media_id: int
+    asset_id: int
+    title: str
+    thread: threading.Thread
+    cancel: threading.Event
+    progress: float | None = None
+
+
+@dataclass(slots=True)
 class _Job:
     id: str
     media_id: int
@@ -77,6 +94,8 @@ class _Job:
     paused: bool = False
     paused_at: float = 0.0
     progress: float | None = None
+    cache_folder: Path | None = None
+    cache_start: int = 0
 
 
 class Engine:
@@ -107,15 +126,20 @@ class Engine:
         # Engine-thread state.
         self._enabled = True
         self._playing = False
+        self._searching = False
         self._policy = Policy()
         self._decision = Decision(False, 0, "Starting", "starting")
         self._next_policy = 0.0
         self._worker: WorkerProcess | None = None
+        self._versions = dict(EXPECTED)  # confirmed by the first worker handshake
         self._worker_error = ""
         self._crashes: list[float] = []
         self._restart_after = 0.0
         self._job: _Job | None = None
         self._job_serial = 0
+        self._local_task: _LocalTask | None = None
+        self._clip_dir = store.frames_dir.parent / "clip-v1"
+        self._whisper_dir = store.frames_dir.parent / "whisper-v1"
         self._idle_since: float | None = None
         self._hold_since: float | None = None
         self._cache_bytes: int | None = None
@@ -148,6 +172,15 @@ class Engine:
     def set_playing(self, playing: bool) -> None:
         self._commands.put(("playing", bool(playing)))
 
+    def set_searching(self, searching: bool) -> None:
+        self._commands.put(("searching", searching))
+
+    def request_transcription(self, media_id: int) -> None:
+        self._commands.put(("transcribe", media_id))
+
+    def cancel_transcription(self, media_id: int) -> None:
+        self._commands.put(("cancel_transcription", media_id))
+
     def set_mode(self, mode: str) -> None:
         self._commands.put(("mode", mode))
 
@@ -159,6 +192,9 @@ class Engine:
 
     def clear_cache(self) -> None:
         self._commands.put(("clear_cache",))
+
+    def configure_resources(self, budget: int, idle_seconds: int, cpu: float) -> None:
+        self._commands.put(("resources", budget, idle_seconds, cpu))
 
     def retry_worker(self) -> None:
         """Forget earlier crashes and missing-binary errors (after a build, or from Settings)."""
@@ -211,15 +247,26 @@ class Engine:
         if kind == "sync":
             changes = self.store.sync(command[1])
             self.store.retry_missing()
+            if changes["removed"]:
+                self._cache_bytes = None
             if any(changes.values()):
                 log.info("[SOMNIUM] queue: %(added)d new, %(changed)d changed, %(moved)d moved, %(removed)d removed",
                          changes)
-            if self._job and self.store.item(self._job.media_id) is None:
-                self._cancel_job("the item left the Library")
+            if self._job:
+                active = self.store.item(self._job.media_id)
+                if active is None or active.state == st.STALE:
+                    self._cancel_job("the item changed or left the Library", state=st.STALE)
+            if self._local_task:
+                active = self.store.item(self._local_task.media_id)
+                if active is None or active.state == st.STALE:
+                    self._cancel_local("the item changed or left the Library", state=st.STALE)
             self._counts_dirty = True
         elif kind == "playing":
             self._playing = command[1]
             self._next_policy = 0.0  # react now, not at the next interval
+        elif kind == "searching":
+            self._searching = command[1]
+            self._next_policy = 0.0
         elif kind == "mode":
             self._policy.set_mode(command[1])
             self._set(mode=command[1])
@@ -228,20 +275,47 @@ class Engine:
             self._enabled = command[1]
             self._set(enabled=command[1])
             if not self._enabled:
+                self._cancel_local("Somnium was turned off")
                 self._cancel_job("Somnium was turned off")
                 self._stop_worker()
             self._next_policy = 0.0
+        elif kind == "local_stage_done":
+            self._local_finished(command[1], command[2], command[3])
+        elif kind == "local_progress":
+            if self._local_task is not None and self._local_task.ticket is command[1]:
+                self._local_task.progress = command[2]
+        elif kind == "transcribe":
+            if self.store.queue_transcription(command[1], transcription.VERSION):
+                self._counts_dirty = True
+        elif kind == "cancel_transcription":
+            item = self.store.item(command[1])
+            if item is not None and item.asset_id is not None:
+                task = self._local_task
+                if task is not None and task.asset_id == item.asset_id and task.stage == transcription.STAGE:
+                    self._cancel_local("transcription cancelled")
+                    task.thread.join(timeout=0.5)
+                self.store.cancel_transcription(item.asset_id)
+                self._emit(transcription.STAGE, item.media_id)
         elif kind == "reanalyse":
+            self._cancel_local("reanalysis requested")
             if self._job and (command[1] is None or command[1] == self._job.media_id):
                 self._cancel_job("reanalysis requested")
             self.store.request_reanalysis(command[1])
             self._counts_dirty = True
         elif kind == "clear_cache":
+            self._cancel_local("the cache was cleared")
             self._cancel_job("the cache was cleared")
+            self._stop_worker()
             self.store.clear_cache()
             self._cache_bytes = 0
             self._counts_dirty = True
             self._emit("frames", None)
+        elif kind == "resources":
+            if self.budget != command[1]:
+                self._cache_bytes = None
+            self.budget, self._policy.idle_override, self._policy.cpu_override = command[1:]
+            self._policy.latches["busy"].reset()
+            self._next_policy = 0.0
         elif kind == "retry_worker":
             self._installed = (0.0, False)
             self._crashes.clear()
@@ -258,9 +332,13 @@ class Engine:
         own = self._worker.cpu_seconds() if self._worker and self._worker.alive() else None
         snap = self._probe.snapshot(self._playing, own) if self._probe else Snapshot(now, playing=self._playing)
         decision = self._policy.decide(snap)
+        if self._searching and decision.run:
+            decision = Decision(False, 0, "Waiting for Scene Search", "search")
         if decision.run:
             if self._cache_bytes is None:
                 self._cache_bytes = self.store.cache_bytes()
+                if self._cache_bytes > self.budget:
+                    self._cache_bytes -= self.store.evict_orphaned_cache(self._cache_bytes - self.budget)
             try:
                 free = shutil.disk_usage(self.store.frames_dir.parent).free
             except OSError:
@@ -277,6 +355,10 @@ class Engine:
 
     def _dispatch(self, now: float) -> None:
         decision = self._decision
+        if self._local_task is not None:
+            if not decision.run:
+                self._cancel_local("on hold", state=st.PAUSED)
+            return
         job = self._job
         if job is not None:
             if not decision.run:
@@ -309,7 +391,15 @@ class Engine:
         self._hold_since = None
         if now < self._restart_after or self._worker_error:
             return
+        transcription_item = self.store.queued_transcription() if transcription.ready(self._whisper_dir) else None
+        if transcription_item is not None:
+            stage = self._next_local_stage(transcription_item)
+            if stage is not None:
+                self._start_local_stage(transcription_item, stage, decision.threads)
+                return
         item = self.store.next_item(now)
+        if item is None and self._backfill():
+            item = self.store.next_item(now)
         if item is None:
             if self._worker is not None:
                 self._idle_since = self._idle_since or now
@@ -321,6 +411,10 @@ class Engine:
             return
         plan = self._plan(item)
         if plan is None:
+            stage = self._next_local_stage(item)
+            if stage:
+                self._start_local_stage(item, stage, decision.threads)
+                return
             self.store.set_state(item.media_id, st.COMPLETED)
             self._counts_dirty = True
             self._emit("frames", item.media_id)
@@ -334,22 +428,25 @@ class Engine:
             "options": {"threads": max(1, decision.threads), "frame_count": frames, "candidates": candidates},
             **payload,
         }
+        folder = Path(payload["output_dir"]) if ("frames" in stages or "timeline" in stages) else None
+        cache_start = self.store.cache_bytes(folder) if folder is not None else 0
         if not self._send(message):
             self._worker_died("the worker closed its input", kill=True)
             return
-        self._job = _Job(job_id, item.media_id, item.title, item.asset_id, stages, now, now)
+        self._job = _Job(job_id, item.media_id, item.title, item.asset_id, stages, now, now, cache_folder=folder,
+                         cache_start=cache_start)
         self.store.set_state(item.media_id, st.SCHEDULED)
         self._counts_dirty = True
 
     def _plan(self, item: st.Item) -> tuple[list[str], dict] | None:
         """Which stages ``item`` still needs, and what the worker needs to run them. None = nothing left."""
-        versions = self._worker_versions()
+        versions = self._versions
         if item.asset_id is None or item.state == st.STALE:
             return ["probe"], {}
         done = self.store.stage_versions(item.asset_id)
         if done.get("probe") != ("done", versions["probe"]):
             return ["probe"], {}
-        needed = [s for s in STAGES[1:] if done.get(s) != ("done", versions[s])]
+        needed = [s for s in STAGES[1:] if s in versions and done.get(s) != ("done", versions[s])]
         if not needed:
             return None
         fingerprint = self.store.asset_fingerprint(item.asset_id) or ""
@@ -360,10 +457,131 @@ class Engine:
             "resume": {s: c for s, c in resume.items() if c is not None},
         }
 
-    def _worker_versions(self) -> dict[str, int]:
-        ready = self._worker.ready if self._worker else {}
-        versions = ready.get("versions") or {}
-        return {stage: int(versions.get(stage, 1)) for stage in STAGES}
+    def _backfill(self) -> bool:
+        """With nothing else to do: take one title that was analysed before a stage existed back into the queue."""
+        stages = [(DIALOGUE, dialogue.VERSION)]
+        stages.extend((stage, self._versions[stage]) for stage in STAGES[2:] if stage in self._versions)
+        stages.append((cinema.STAGE, cinema.VERSION))
+        if clip.ready(self._clip_dir):
+            stages.append(("vision", clip.VERSION))
+        for stage, version in stages:
+            if self.store.requeue_missing_stage(stage, version, limit=1):
+                self._counts_dirty = True
+                return True
+        return False
+
+    # ------------------------------------------------------------ local processing stages
+    def _next_local_stage(self, item: st.Item) -> str | None:
+        if item.asset_id is None:
+            return None
+        versions = self.store.stage_versions(item.asset_id)
+        if versions.get(DIALOGUE) != ("done", dialogue.VERSION):
+            return DIALOGUE
+        if (versions.get(transcription.STAGE) in (("queued", transcription.VERSION), ("running", transcription.VERSION))
+                and transcription.ready(self._whisper_dir)):
+            return transcription.STAGE
+        if versions.get(cinema.STAGE) != ("done", cinema.VERSION):
+            return cinema.STAGE
+        if versions.get("vision") != ("done", clip.VERSION) and clip.ready(self._clip_dir):
+            return "vision"
+        return None
+
+    def _start_local_stage(self, item: st.Item, stage: str, threads: int) -> None:
+        cancel = threading.Event()
+        ticket = object()
+        asset_id = item.asset_id
+        if asset_id is None:
+            return
+
+        def run() -> None:
+            try:
+                if stage == DIALOGUE:
+                    result = dialogue.index_asset(self.store, asset_id, item.path, cancel)
+                elif stage == transcription.STAGE:
+                    if any(t["cue_count"] for t in self.store.tracks_for(asset_id) if t["kind"] != "generated"):
+                        result = "", []
+                    else:
+                        result = transcription.transcribe(
+                            self.store, asset_id, item.path, self._whisper_dir, cancel, threads,
+                            lambda share: self._commands.put(("local_progress", ticket, share)),
+                        )
+                elif stage == cinema.STAGE:
+                    result = cinema.measure(self.store, item.media_id, asset_id)
+                else:
+                    result = semantic.index(self.store, item.media_id, self._clip_dir, cancel, max(1, min(threads, 2)))
+                self._commands.put(("local_stage_done", ticket, result, None))
+            except (dialogue.Cancelled, Cancelled):
+                self._commands.put(("local_stage_done", ticket, None, "cancelled"))
+            except Exception as error:
+                log.warning("[SOMNIUM] %s for %s failed: %s", stage, item.title, error)
+                self._commands.put(("local_stage_done", ticket, None, str(error) or type(error).__name__))
+            finally:
+                self.store.close()
+
+        thread = threading.Thread(target=run, name=f"somnium-{stage}", daemon=True)
+        self._local_task = _LocalTask(ticket, stage, item.media_id, asset_id, item.title, thread, cancel)
+        self.store.set_state(item.media_id, st.ANALYZING)
+        self._counts_dirty = True
+        thread.start()
+
+    def _local_finished(self, ticket: object, result, error: str | None) -> None:
+        task = self._local_task
+        if task is None or task.ticket is not ticket:
+            return
+        self._local_task = None
+        item = self.store.item(task.media_id)
+        if item is None or item.asset_id != task.asset_id or error == "cancelled":
+            return
+        if task.stage == DIALOGUE:
+            self.store.mark_stage(task.asset_id, DIALOGUE, dialogue.VERSION, {"error": error} if error else {"cues": result})
+        elif task.stage == transcription.STAGE:
+            self._finish_transcription(task.asset_id, result, error)
+        elif task.stage == cinema.STAGE:
+            self.store.mark_stage(task.asset_id, cinema.STAGE, cinema.VERSION, result if not error else {"error": error})
+        elif error:
+            self.store.mark_stage(task.asset_id, "vision", clip.VERSION, {"error": error})
+        else:
+            self.store.record_embeddings(task.asset_id, clip.VERSION, result, semantic.centroid(result))
+        pending = self._plan(item) is not None or self._next_local_stage(item)
+        self.store.set_state(task.media_id, st.PARTIAL if pending else st.COMPLETED)
+        self._emit(task.stage, task.media_id)
+        self._counts_dirty = True
+
+    def _finish_transcription(self, asset_id: int, result, error: str | None) -> None:
+        if error:
+            self.store.fail_transcription(asset_id, error)
+            return
+        language, cues = result
+        if cues:
+            fingerprint = self.store.asset_fingerprint(asset_id)
+            if fingerprint is None:
+                return
+            try:
+                folder = self.store.asset_dir(fingerprint)
+                folder.mkdir(parents=True, exist_ok=True)
+                target = folder / "somnium-generated.srt"
+                temporary = target.with_suffix(".part")
+                temporary.write_text(transcription.subtitle_text(cues), encoding="utf-8")
+                temporary.replace(target)
+            except OSError as exc:
+                self.store.fail_transcription(asset_id, str(exc))
+                return
+            self.store.replace_track(asset_id, "generated", str(target), language, transcription.LABEL,
+                                     cues, transcription.VERSION)
+            self._cache_bytes = None
+        self.store.mark_stage(asset_id, transcription.STAGE, transcription.VERSION, {"cues": len(cues)})
+        if cues:
+            self.store.connection().execute("DELETE FROM stages WHERE asset_id = ? AND stage = ?", (asset_id, cinema.STAGE))
+
+    def _cancel_local(self, why: str, state: str = st.PARTIAL) -> None:
+        task, self._local_task = self._local_task, None
+        if task is None:
+            return
+        task.cancel.set()
+        if self.store.item(task.media_id) is not None:
+            self.store.set_state(task.media_id, state)
+        log.info("[SOMNIUM] set %s for %s aside: %s", task.stage, task.title, why)
+        self._counts_dirty = True
 
     # ------------------------------------------------------------ worker messages
 
@@ -396,7 +614,7 @@ class Engine:
         if job is None or message.get("id") not in (None, job.id):
             return  # a late message about a job that was cancelled
         job.last_message = now
-        versions = self._worker_versions()
+        versions = self._versions
         if kind == "stage_started":
             if not job.paused:
                 self.store.set_state(job.media_id, st.ANALYZING)
@@ -417,14 +635,24 @@ class Engine:
                 self.store.set_state(job.media_id, st.PARTIAL)  # leaves STALE; the remaining stages follow
             elif stage == "frames" and job.asset_id is not None:
                 count = self.store.record_frames(job.asset_id, versions["frames"], result)
-                self._cache_bytes = None  # measure again before the next job
                 log.info("[SOMNIUM] %s: %d frames from %s candidates", job.title, count, result.get("candidates"))
                 self._emit("frames", job.media_id)
+            elif stage == "shots" and job.asset_id is not None:
+                count = self.store.record_shots(job.asset_id, versions["shots"], result)
+                log.info("[SOMNIUM] %s: %d shots", job.title, count)
+                self._emit("shots", job.media_id)
+            elif stage == "timeline" and job.asset_id is not None:
+                count = self.store.record_timeline(job.asset_id, versions["timeline"], result)
+                log.info("[SOMNIUM] %s: %d timeline thumbnails", job.title, count)
+                self._emit("timeline", job.media_id)
+            elif stage == "audio" and job.asset_id is not None:
+                self.store.mark_stage(job.asset_id, stage, versions[stage], result)
         elif kind == "job_done":
             self._job = None
+            self._update_cache_bytes(job)
             item = self.store.item(job.media_id)
             if item is not None:
-                if self._plan(item) is None:
+                if self._plan(item) is None and not self._next_local_stage(item):
                     self.store.set_state(job.media_id, st.COMPLETED)
                     self._emit("frames", job.media_id)
                 elif item.state not in (st.STALE, st.PARTIAL):
@@ -432,10 +660,16 @@ class Engine:
             self._counts_dirty = True
         elif kind == "job_failed":
             self._job = None
+            self._update_cache_bytes(job)
             self._job_failed(job, message)
             self._counts_dirty = True
         elif kind == "cancelled":
             self._job = None
+            self._update_cache_bytes(job)
+
+    def _update_cache_bytes(self, job: _Job) -> None:
+        if self._cache_bytes is not None and job.cache_folder is not None:
+            self._cache_bytes = max(0, self._cache_bytes + self.store.cache_bytes(job.cache_folder) - job.cache_start)
 
     def _job_failed(self, job: _Job, message: dict) -> None:
         code, text = message.get("code") or "failed", message.get("message") or ""
@@ -461,6 +695,7 @@ class Engine:
         job, self._job = self._job, None
         log.warning("[SOMNIUM] the worker stopped unexpectedly (%s)", why)
         if job is not None:
+            self._update_cache_bytes(job)
             item = self.store.item(job.media_id)
             if item is not None:
                 if item.attempts + 1 >= MAX_ATTEMPTS:
@@ -493,6 +728,9 @@ class Engine:
             self._worker_died(str(error))
             return False
         self._worker = worker
+        announced = ready.get("versions") or {}
+        self._versions = {stage: int(announced.get(stage, 1))
+                          for stage in STAGES if stage in ("probe", "frames") or stage in announced}
         log.info("[SOMNIUM] worker %s started (pid %s, ffmpeg %s)", ready.get("version"), worker.pid,
                  ready.get("ffmpeg") or "missing")
         if not ready.get("ffmpeg") or not ready.get("ffprobe"):
@@ -517,6 +755,8 @@ class Engine:
         if job is None:
             return
         self._send({"type": "cancel", "id": job.id})
+        if job.cache_folder is not None:
+            self._cache_bytes = None
         if self.store.item(job.media_id) is not None:
             self.store.set_state(job.media_id, state)
         log.info("[SOMNIUM] set %s aside: %s", job.title, why)
@@ -529,6 +769,7 @@ class Engine:
         self._idle_since = self._hold_since = None
 
     def _shutdown(self) -> None:
+        self._cancel_local("shutting down")
         job, self._job = self._job, None
         if job is not None:
             self._send({"type": "cancel", "id": job.id})
@@ -560,7 +801,7 @@ class Engine:
             state, reason = "unavailable", self._worker_error
         elif not self._worker_installed():
             state, reason = "unavailable", "The analysis engine is not installed"
-        elif job is not None and not job.paused:
+        elif (job is not None and not job.paused) or self._local_task is not None:
             state, reason = "working", self._decision.reason if self._decision.run else ""
         elif job is not None or (not self._decision.run and counts.get("total", 0) > counts.get(st.COMPLETED, 0)
                                  + counts.get(st.FAILED, 0)):
@@ -574,9 +815,10 @@ class Engine:
         with self._lock:
             s = self._status
             s.state, s.reason, s.counts, s.worker, s.decision = state, reason, counts, info, self._decision.code
-            s.current_media_id = job.media_id if job else None
-            s.current_title = job.title if job else None
-            s.progress = job.progress if job else None
+            current = job or self._local_task
+            s.current_media_id = current.media_id if current else None
+            s.current_title = current.title if current else None
+            s.progress = current.progress if current else None
             s.cache_bytes = self._cache_bytes or 0
             snapshot = self.status()
         if not snapshot.same_as(self._published):

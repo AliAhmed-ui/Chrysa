@@ -102,3 +102,81 @@ With *Spoiler protection* on (default), frames of a title you have not finished 
 35 %, or from before where you stopped if that is further in (`SomniumService.visible_until`). The hero
 uses the 1920 px frame only when that frame qualifies; otherwise it uses the best qualifying 960 px one.
 A title's sheet says how many later frames are hidden and offers to show them.
+
+
+## Shot boundaries (stage `shots`, Phase 2)
+
+**Method.** The film is decoded densely but tiny: 64x36 RGB at 6 samples per second, in segments of 240 s (4 s of
+context decoded either side so a segment's edges are judged like its middle), one ffmpeg process per segment,
+`-skip_loop_filter all`. Each sample becomes a 64-number feature: a 16-bin luma histogram and a 4x4 grid of mean
+R, G, B. The distance between two samples is half the histogram L1 distance plus half the (tripled, clipped)
+mean layout difference. Nothing is a model.
+
+* **Hard cut**: a step that is a local peak, at least `0.20`, and at least 2.4x the median of the previous 12
+  steps (so busy scenes need a bigger jump than quiet ones). A one-sample flash and its return are not cuts.
+  A jump into or out of black is a cut like any other.
+* **Fade**: a run of at least 3 near-black samples (97 % of pixels darker than 12 % luma) that was entered and left
+  gradually; one boundary at its middle.
+* **Dissolve**: a change of at least 0.30 across 1 s that is made of steps below the cut threshold, with a still
+  picture on both sides. One boundary at its middle.
+* Boundaries closer than 0.4 s keep the stronger one. Times are accurate to one sample (about 0.17 s).
+* Each shot stores its mean feature quantised to 64 bytes (`shots.sig`) for grouping into sequences.
+* Checkpoints after each segment carry the finished shots and the open shot's running sum, so a stopped job
+  resumes at the next segment and produces the same answer (`test_shots_are_found_at_the_cuts_and_a_resume…`).
+
+**Accuracy (measured).** 6 clips of 32 s were built from real library footage (4 films each, 4 s pieces, so the
+joins are known exactly): 3 with hard cuts, 2 with 1 s dissolves (ffmpeg `xfade`), 1 with fades through black.
+That is 42 known transitions.
+
+| | found within ±0.5 s | |
+| --- | --- | --- |
+| hard cuts | 19 of 21 | 0.90 |
+| dissolves | 13 of 14 | 0.93 |
+| fades | 7 of 7 | 1.00 |
+| all | 39 of 42 | **recall 0.93** |
+
+Precision cannot be stated properly with this set: the 4 s pieces of real film contain cuts of their own that
+are not labelled, so 36 "extra" detections are only a worst case (precision >= 0.52). Six of them were looked at
+in a contact sheet: four were real cuts inside a source piece, two (an underwater shot, fast motion) were
+uncertain. The misses were weak cuts between two similar dark pictures. This is **not** the hand-labelled
+real-clip F1 the Phase 2 acceptance asks for; that still needs hand labelling of some real scenes.
+Tried and rejected: `-skip_frame noref` decodes 25 % faster (17.5 s -> 13.2 s per 240 s of 1080p) but
+lowered recall from 0.93 to 0.90 and added false cuts, so it is not used.
+
+**Cost (measured, one thread, 1080p H.264).** Heat (1995), 2 h 50 min: 1995 shots (1817 cuts, 123 fades,
+54 dissolves, mean 5.1 s), about 15.6 min of CPU, which is ~11x real time, peak RSS 116 MB (that run shared
+the machine with an accidental duplicate of itself, so the wall time of 14.5 min is not a clean figure).
+Across a 300-title library this is a long background job (days at one thread); the engine runs it behind the
+existing resource policy, after the frames stage, and backlog titles are queued one at a time and only when
+nothing newer waits.
+
+**Limits.** No whip-pan or match-cut handling; dissolves shorter than ~0.7 s read as cuts and slow ones as
+nothing; a fast montage may be under-segmented at 6 samples/s; HDR is compared untonemapped (fine for
+changes, not for colour); a "shot" in black is possible between two cuts.
+
+### Shot detection v2
+
+The detector also compares normalised luminance patterns across adjacent samples. An isolated
+texture change can identify a cut between two dark pictures with similar histograms. Sustained
+changes are weighed as motion, which can suppress false boundaries during a fast pan. The updated
+stage reruns independently of previously indexed dialogue and representative frames.
+
+Four 12-second excerpts from two films and two episodes were labelled at six frames per second,
+with one-to-one matches within 0.25 seconds. The revised version found five of five hard cuts and
+reported one extra cut, for precision 0.83, recall 1.00 and F1 0.91. Version 1 found one cut with four
+extra detections (F1 0.20) on the same clips. This set includes dark shots and a continuous shot
+with whip pans. It was used to tune the detector and contains no labelled dissolves.
+
+### Timeline thumbnails and visual sequences
+
+The separate `timeline` stage decodes batches of up to 30 seconds using FFmpeg. It samples every two
+seconds on shorter titles, increasing the interval to keep at most 1,500 samples. The worker
+filters black, blown-out, flat and blurred images, writes 224 × 126 JPEGs and checkpoints completed
+batches. The cache is keyed by content fingerprint and stage version. Timeline thumbnails use
+the same HDR tone mapping as representative frames when FFmpeg provides the required filters.
+
+The Scene Explorer groups neighbouring shots when their coarse colour and luminance signatures
+are similar to the first shot. A dissolve, fade, time gap or group longer than 24 seconds starts a
+new group. The best in-range thumbnail is chosen by measured image quality, with a small preference
+for frames away from the edges. Cues and thumbnails beyond the spoiler limit are excluded.
+Short shots may have no sampled picture.

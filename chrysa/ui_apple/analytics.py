@@ -9,6 +9,7 @@ from PyQt6.QtWidgets import QDialog, QFrame, QHBoxLayout, QLabel, QPushButton, Q
 from ..analytics import Analytics, compute, format_hours
 from ..library import Library
 from . import theme
+from .signature import Rule
 
 
 class BarChart(QWidget):
@@ -85,8 +86,8 @@ class AnalyticsDashboardWidget(QDialog):
         bounds = host.size() if host is not None else QSize(1280, 800)
         self.resize(min(720, int(bounds.width() * 0.6)), min(780, int(bounds.height() * 0.72)))
         self.setStyleSheet(
-            f"#analyticsCard {{ background: {theme.SURFACE}; border: 1px solid {theme.BORDER}; border-radius: 12px; }}"
-            f"#bigNumber {{ color: {theme.TEXT}; font-size: 44px; font-weight: 700; }}"
+            f"#analyticsCard {{ background: transparent; border: none; border-bottom: 1px solid {theme.BORDER}; }}"
+            f'#bigNumber {{ color: {theme.TEXT}; font-family: "{theme.DISPLAY_FAMILY}"; font-size: 52px; font-weight: 500; }}'
             f"#smallNumber {{ color: {theme.TEXT}; font-size: 22px; font-weight: 600; }}"
         )
 
@@ -96,7 +97,7 @@ class AnalyticsDashboardWidget(QDialog):
         self._note.setObjectName("hint")
         self._note.setWordWrap(True)
 
-        total, total_layout = _card("TOTAL HOURS WATCHED")
+        total, total_layout = _card("Total hours watched")
         self._total = QLabel()
         self._total.setObjectName("bigNumber")
         self._breakdown = QLabel()
@@ -104,7 +105,7 @@ class AnalyticsDashboardWidget(QDialog):
         total_layout.addWidget(self._total)
         total_layout.addWidget(self._breakdown)
 
-        completion, completion_layout = _card("COMPLETION RATE")
+        completion, completion_layout = _card("Completion rate")
         row = QHBoxLayout()
         self._rate = QLabel()
         self._rate.setObjectName("smallNumber")
@@ -114,15 +115,15 @@ class AnalyticsDashboardWidget(QDialog):
         row.addWidget(self._rate_detail, 1)
         completion_layout.addLayout(row)
 
-        weekly, weekly_layout = _card("HOURS PER WEEK")
+        weekly, weekly_layout = _card("Hours per week")
         self._weekly = BarChart()
         weekly_layout.addWidget(self._weekly)
 
-        categories, categories_layout = _card("WHAT YOU WATCH")
+        categories, categories_layout = _card("What you watch")
         self._categories = BarChart()
         categories_layout.addWidget(self._categories)
 
-        shows, shows_layout = _card("MOST WATCHED SHOWS")
+        shows, shows_layout = _card("Most watched shows")
         self._shows = BarChart()
         shows_layout.addWidget(self._shows)
 
@@ -154,6 +155,7 @@ class AnalyticsDashboardWidget(QDialog):
         layout.setContentsMargins(24, 22, 24, 20)
         layout.setSpacing(12)
         layout.addWidget(title)
+        layout.addWidget(Rule())
         layout.addWidget(scroll, 1)
         layout.addLayout(buttons)
         self.refresh()

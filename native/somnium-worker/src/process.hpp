@@ -24,6 +24,7 @@ struct RunOptions {
     std::string input;                                   // written to stdin, then stdin is closed
     std::chrono::milliseconds timeout{std::chrono::seconds(120)};
     const std::atomic<bool>* cancel = nullptr;           // when it turns true the child is killed
+    const std::atomic<bool>* pause = nullptr;            // a paused child consumes neither CPU nor its timeout
     std::size_t max_output = 256u << 20;                 // stdout beyond this is an error (runaway decode)
 };
 

@@ -2,11 +2,10 @@
 
 from __future__ import annotations
 
-import time
-import zlib
 from dataclasses import dataclass
 
 from PyQt6.QtCore import (
+    QEvent,
     QEasingCurve,
     QPoint,
     QPointF,
@@ -14,37 +13,32 @@ from PyQt6.QtCore import (
     QRectF,
     QSize,
     Qt,
-    QTimer,
     QVariantAnimation,
     pyqtSignal,
 )
 from PyQt6.QtGui import (
-    QBrush,
     QColor,
     QFont,
     QFontMetrics,
     QFontMetricsF,
-    QGradient,
     QIcon,
     QLinearGradient,
     QPainter,
     QPainterPath,
     QPen,
-    QPolygonF,
     QRadialGradient,
 )
 from PyQt6.QtWidgets import QFrame, QHBoxLayout, QLabel, QPushButton, QScrollArea, QToolButton, QVBoxLayout, QWidget
 
-from ..models import Media, Show, format_duration, plural
+from ..models import Media, Show, format_duration
 from . import icons, theme
 from .images import ImageLoader
 
-CARD_INSET = 12  # room around a card's picture for its soft shadow and hover lift
-CARD_WIDTH = 272  # a landscape card: whole widget, shadow room included
-POSTER_WIDTH = 194  # a poster card: 170px picture + shadow room
+CARD_INSET = 8  # space around the artwork, including its hover lift
+CARD_WIDTH = 255  # a landscape card: whole widget, shadow room included
+POSTER_WIDTH = 176
 CARD_GAP = 0
 CAPTION_HEIGHT = 46  # title + subtitle under the picture
-RADIUS = 14.0
 LIFT = 3.0  # how far the picture rises on hover
 DETAILS_WIDTH, DETAILS_HEIGHT = 56, 22  # the Details pill on a card's picture
 
@@ -79,7 +73,9 @@ class CardModel:
     thumb_media_id: int | None = None  # repaint when this media's frame grab arrives
     badge: str = ""  # short translucent tag on the picture ("S1:E4", "2h 50m")
     poster: bool = False  # a tall 2:3 poster card instead of a landscape 16:9 one
-    details: bool = False  # show the Details button (not wanted on "Other Videos" or search results)
+    details: bool = False
+    quiet: bool = False  # expose secondary controls on interaction
+    poster_art: bool | None = None  # explicit poster, or a frame in a typographic cover
 
 
 def movie_card(media: Media, poster: bool = False, details: bool = False) -> CardModel:
@@ -91,14 +87,13 @@ def movie_card(media: Media, poster: bool = False, details: bool = False) -> Car
     return CardModel(
         media, media.title, " · ".join(parts), media.image,
         media.fraction if media.in_progress else None, media.is_finished, media.id,
-        format_duration(media.total_duration), poster, details,
+        "", poster, details,
     )
 
 
 def show_card(show: Show, poster: bool = False, details: bool = False) -> CardModel:
-    badge = plural(show.season_count, "Season") if show.season_count else ""
     return CardModel(
-        show, show.title, show.summary, show.image, thumb_media_id=show.first_media_id, badge=badge, poster=poster,
+        show, show.title, show.summary, show.image, thumb_media_id=show.first_media_id, poster=poster,
         details=details,
     )
 
@@ -143,7 +138,7 @@ class SmoothScrollArea(QScrollArea):
 
     def wheelEvent(self, event) -> None:
         delta = event.angleDelta().y()
-        if not event.pixelDelta().isNull() or delta == 0:
+        if theme.reduced_motion() or not event.pixelDelta().isNull() or delta == 0:
             super().wheelEvent(event)  # touchpads already scroll smoothly
             return
         bar = self.verticalScrollBar()
@@ -170,8 +165,6 @@ class MediaCard(QWidget):
         self._images = images
         self._hover = 0.0
         self._pressed = False
-        self._tint: QColor | None = None  # the artwork's dominant colour, for the hover underglow
-        self._tint_of: str | None = None
         self.setFixedSize(card_width(model.poster), card_height(card_width(model.poster), model.poster))
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setFocusPolicy(Qt.FocusPolicy.TabFocus)
@@ -191,14 +184,17 @@ class MediaCard(QWidget):
             self._details.setAccessibleName(f"Details for {model.title}")
             self._details.setFixedSize(DETAILS_WIDTH, DETAILS_HEIGHT)
             self._details.clicked.connect(lambda: self.detailsRequested.emit(self.model.payload))
+            if self.model.quiet:
+                self._details.installEventFilter(self)
             self.apply_theme()
             self._place_details()
+            self._show_details(False)
 
     def apply_theme(self) -> None:
         if self._details is not None:  # a dark pill in every theme, like the badges; only the focus ring follows
             self._details.setStyleSheet(
                 "QPushButton#cardDetails { background: rgba(0, 0, 0, 0.65); color: rgba(255, 255, 255, 0.88);"
-                " border: 1px solid rgba(255, 255, 255, 0.14); border-radius: 11px; padding: 0;"
+                " border: 1px solid rgba(255, 255, 255, 0.14); border-radius: 4px; padding: 0;"
                 f" font-size: 11px; font-weight: 500; }}"
                 " QPushButton#cardDetails:hover { background: rgba(0, 0, 0, 0.82); color: #ffffff; }"
                 f" QPushButton#cardDetails:focus {{ border: 2px solid {theme.ACCENT}; }}"
@@ -209,6 +205,15 @@ class MediaCard(QWidget):
         if self._details is not None:
             rect = self._picture_rect()
             self._details.move(round(rect.right()) - DETAILS_WIDTH - 9, round(rect.top()) + 9)
+
+    def _show_details(self, active: bool) -> None:
+        if self.model.quiet and self._details is not None:
+            self._details.setVisible(active or self.hasFocus() or self._details.hasFocus())
+
+    def eventFilter(self, obj, event) -> bool:
+        if obj is self._details and event.type() == QEvent.Type.FocusOut:
+            self._details.setVisible(self.underMouse() or self.hasFocus())
+        return super().eventFilter(obj, event)
 
     # ------------------------------------------------------------- updates
 
@@ -241,19 +246,23 @@ class MediaCard(QWidget):
         self._animation.start()
 
     def enterEvent(self, event) -> None:
+        self._show_details(True)
         self._animate_to(1.0)
         super().enterEvent(event)
 
     def leaveEvent(self, event) -> None:
         self._pressed = False
+        self._show_details(False)
         self._animate_to(0.0)
         super().leaveEvent(event)
 
     def focusInEvent(self, event) -> None:
+        self._show_details(True)
         self.update()
         super().focusInEvent(event)
 
     def focusOutEvent(self, event) -> None:
+        self._show_details(self.underMouse())
         self.update()
         super().focusOutEvent(event)
 
@@ -276,6 +285,10 @@ class MediaCard(QWidget):
     def keyPressEvent(self, event) -> None:
         if event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter, Qt.Key.Key_Space):
             self.activated.emit(self.model.payload)
+        elif event.key() == Qt.Key.Key_Menu or (
+            event.key() == Qt.Key.Key_F10 and event.modifiers() & Qt.KeyboardModifier.ShiftModifier
+        ):
+            self.menuRequested.emit(self.model.payload, self.mapToGlobal(self.rect().center()))
         else:
             super().keyPressEvent(event)
 
@@ -299,33 +312,19 @@ class MediaCard(QWidget):
         )
         t = self._hover
         rect = self._picture_rect()
-        flat = theme.FLAT
-        RADIUS = float(theme.RADIUS_M) if flat else globals()["RADIUS"]
-        if flat:
-            paint_shadow(painter, rect, RADIUS, 0.30 + 0.45 * t, offset=2.0 + 2.0 * t, layers=5, feather=1.2)
-        else:
-            paint_shadow(painter, rect, RADIUS, 0.55 + 0.45 * t, glow=t)
-
+        RADIUS = float(theme.RADIUS_S)
         outline = QPainterPath()
         outline.addRoundedRect(rect, RADIUS, RADIUS)
         painter.save()
         painter.setClipPath(outline)
-        pixmap = self._images.get(self.model.image, rect.size().toSize(), self.devicePixelRatioF(), self)
-        if pixmap is not None:
-            painter.drawPixmap(rect.toAlignedRect(), pixmap)
-            if self._tint_of != self.model.image:
-                self._tint_of = self.model.image
-                self._tint = vivid(
-                    pixmap.toImage().scaled(
-                        1, 1, Qt.AspectRatioMode.IgnoreAspectRatio, Qt.TransformationMode.SmoothTransformation
-                    ).pixelColor(0, 0)
-                )
+        if self.model.poster_art is False:
+            self._paint_frame_cover(painter, rect)
         else:
-            paint_placeholder(painter, rect, self.model.title)
-            self._tint = vivid(QColor.fromHsv(zlib.crc32(self.model.title.encode("utf-8", "replace")) % 360, 160, 140))
-        if not flat:
-            painter.fillRect(rect, QColor(255, 255, 255, 14))  # the glass surface wash
-
+            pixmap = self._images.get(self.model.image, rect.size().toSize(), self.devicePixelRatioF(), self)
+            if pixmap is not None:
+                painter.drawPixmap(rect.toAlignedRect(), pixmap)
+            else:
+                paint_placeholder(painter, rect, self.model.title)
         scrim = QLinearGradient(0, rect.top() + rect.height() * (0.7 if self.model.poster else 0.55), 0, rect.bottom())
         scrim.setColorAt(0.0, QColor(0, 0, 0, 0))
         scrim.setColorAt(1.0, QColor(0, 0, 0, 120 if self.model.progress is not None else 70))
@@ -340,64 +339,37 @@ class MediaCard(QWidget):
             glyph = QRectF(centre.x() - 10, centre.y() - 10, 20, 20)
             icons.paint(painter, "play" if isinstance(self.model.payload, Media) else "chevron-right", glyph)
             painter.setOpacity(1.0)
-        # Inner specular hairline along the top edge: 1px rgba(255,255,255,.15), fading out at the corners.
-        spec = QLinearGradient(rect.left(), 0, rect.right(), 0)
-        spec.setColorAt(0.0, QColor(255, 255, 255, 0))
-        spec.setColorAt(0.2, QColor(255, 255, 255, 38))
-        spec.setColorAt(0.8, QColor(255, 255, 255, 38))
-        spec.setColorAt(1.0, QColor(255, 255, 255, 0))
-        if not flat:
-            painter.fillRect(QRectF(rect.left(), rect.top(), rect.width(), 1.0), spec)
         painter.restore()
 
         if self.model.progress is not None:
-            track = QRectF(rect.left() + 12, rect.bottom() - 11, rect.width() - 24, 3.5)
+            track = QRectF(rect.left() + 8, rect.bottom() - 7, rect.width() - 16, 2)
             painter.setPen(Qt.PenStyle.NoPen)
             painter.setBrush(QColor(255, 255, 255, 80))
             painter.drawRoundedRect(track, 1.75, 1.75)
             fill = QRectF(track)
-            fill.setWidth(max(3.5, track.width() * min(1.0, max(0.0, self.model.progress))))
+            fill.setWidth(max(2.0, track.width() * min(1.0, max(0.0, self.model.progress))))
             painter.setBrush(QColor(theme.ACCENT))  # the playhead
             painter.drawRoundedRect(fill, 1.75, 1.75)
 
         if self.model.badge:
             paint_pill(painter, QPointF(rect.left() + 9, rect.top() + 9), self.model.badge)
         if self.model.watched:
-            shift = DETAILS_WIDTH + 6 if self._details is not None else 0  # the check sits left of Details
+            shift = DETAILS_WIDTH + 6 if self._details is not None and self._details.isVisible() else 0  # the check sits left of Details
             badge = QRectF(rect.right() - 29 - shift, rect.top() + 9, 20, 20)
             painter.setPen(QPen(QColor(255, 255, 255, 36), 1))
             painter.setBrush(QColor(0, 0, 0, 166))
             painter.drawEllipse(badge)
             icons.paint(painter, "check", badge.adjusted(4.5, 4.5, -4.5, -4.5), "#ffffff")
 
-        # Physical glass rim: specular light on the top and left edges, dark refraction on the bottom and right.
         painter.setBrush(Qt.BrushStyle.NoBrush)
-        if self.hasFocus():
-            painter.setPen(QPen(QColor(theme.ACCENT), 2))
-            painter.drawRoundedRect(rect.adjusted(1, 1, -1, -1), RADIUS, RADIUS)
-        elif flat:  # one hairline all round, like a macOS thumbnail
-            painter.setPen(QPen(QColor(255, 255, 255, 26) if theme.SCHEME == "dark" else QColor(0, 0, 0, 24), 1))
+        border = theme.ACCENT if self.hasFocus() else theme.mix(theme.BORDER, theme.ACCENT, t * 0.45)
+        painter.setPen(QPen(QColor(border), 2 if self.hasFocus() else 1))
+        if self.hasFocus() or not self.model.quiet:
             painter.drawRoundedRect(rect.adjusted(0.5, 0.5, -0.5, -0.5), RADIUS, RADIUS)
-        else:
-            edge = rect.adjusted(0.5, 0.5, -0.5, -0.5)
-            lit = QPainterPath()
-            lit.addPolygon(QPolygonF([rect.topLeft(), rect.topRight(), rect.bottomLeft()]))
-            painter.save()
-            painter.setClipPath(lit)
-            painter.setPen(QPen(QColor(255, 255, 255, round(70 + 70 * t)), 1))
-            painter.drawRoundedRect(edge, RADIUS, RADIUS)
-            painter.restore()
-            shade = QPainterPath()
-            shade.addPolygon(QPolygonF([rect.topRight(), rect.bottomRight(), rect.bottomLeft()]))
-            painter.save()
-            painter.setClipPath(shade)
-            painter.setPen(QPen(QColor(0, 0, 0, 90), 1))
-            painter.drawRoundedRect(edge, RADIUS, RADIUS)
-            painter.restore()
 
         text_width = rect.width() - 4
         left = rect.left() + 2
-        font = theme.ui_font(13, QFont.Weight.DemiBold)
+        font = theme.ui_font(16 if self.model.quiet else 13, QFont.Weight.DemiBold)
         metrics = QFontMetricsF(font)
         baseline = CARD_INSET + rect.height() + 20
         painter.setFont(font)
@@ -406,7 +378,7 @@ class MediaCard(QWidget):
             QPointF(left, baseline), metrics.elidedText(self.model.title, Qt.TextElideMode.ElideRight, text_width)
         )
         if self.model.subtitle:
-            font = theme.ui_font(12)
+            font = theme.ui_font(13 if self.model.quiet else 12)
             metrics = QFontMetricsF(font)
             painter.setFont(font)
             painter.setPen(QColor(theme.TEXT_MUTED))
@@ -416,27 +388,29 @@ class MediaCard(QWidget):
             )
         painter.end()
 
+    def _paint_frame_cover(self, painter: QPainter, rect: QRectF) -> None:
+        """Use a real still in a portrait composition when no cover exists."""
+        painter.fillRect(rect, QColor(theme.SURFACE))
+        frame = QRectF(rect.left(), rect.top(), rect.width(), rect.height() * 0.62)
+        pixmap = self._images.get(self.model.image, frame.size().toSize(), self.devicePixelRatioF(), self)
+        if pixmap is not None:
+            painter.drawPixmap(frame.toAlignedRect(), pixmap)
+            shade = QLinearGradient(0, frame.center().y(), 0, frame.bottom())
+            clear = QColor(theme.SURFACE)
+            clear.setAlpha(0)
+            shade.setColorAt(0, clear)
+            shade.setColorAt(1, QColor(theme.SURFACE))
+            painter.fillRect(frame, shade)
+        else:
+            icons.paint(painter, "film", QRectF(rect.center().x() - 12, rect.top() + 26, 24, 24), theme.ICON_IDLE)
+        left = rect.left() + 15
+        y = rect.bottom() - 20
+        painter.fillRect(QRectF(left, y - 68, 20, 1), QColor(theme.ACCENT_ALT))
+        painter.setFont(theme.display_font(28))
+        painter.setPen(QColor(theme.TEXT_SOFT))
+        painter.drawText(QRectF(left, y - 60, rect.width() - 30, 62),
+                         int(Qt.TextFlag.TextWrapAnywhere | Qt.TextFlag.TextWordWrap), self.model.title)
 
-def paint_shadow(
-    painter: QPainter, rect: QRectF, radius: float, strength: float = 1.0, glow: float = 0.0,
-    feather: float = 1.1, offset: float = 4.0, layers: int = 7, glow_colour: QColor | None = None,
-) -> None:
-    """A soft, feathered drop shadow under *rect*, plus an optional faint white/blue glow."""
-    painter.save()
-    painter.setPen(Qt.PenStyle.NoPen)
-    for i in range(layers, 0, -1):
-        spread = i * feather
-        painter.setBrush(QColor(0, 0, 0, round(strength * 20 * (1 - i / (layers + 1)) + 3)))
-        painter.drawRoundedRect(
-            rect.adjusted(-spread, -spread + offset, spread, spread + offset), radius + spread, radius + spread
-        )
-    if glow > 0.01:  # a coloured underglow, strongest just below the card
-        colour = glow_colour or QColor(255, 255, 255)
-        for i in range(10, 0, -1):
-            tone = QColor(colour.red(), colour.green(), colour.blue(), round(glow * 34 * (1 - i / 11)))
-            painter.setBrush(tone)
-            painter.drawRoundedRect(rect.adjusted(-i, -i + 7, i, i + 7), radius + i, radius + i)
-    painter.restore()
 
 
 def paint_pill(painter: QPainter, origin: QPointF, text: str, size: int = 11) -> QRectF:
@@ -550,122 +524,18 @@ class PlayButton(QPushButton):
         painter.end()
 
 
-def vivid(colour: QColor, value: float = 0.85, floor: float = 0.55) -> QColor:
-    """A saturated, bright version of a sampled colour (greys fall back to violet)."""
-    hue = colour.hsvHueF()
-    if hue < 0:
-        hue = 0.74
-    return QColor.fromHsvF(hue, min(1.0, max(colour.hsvSaturationF() * 1.2, floor)), value)
+class BrandLabel(QLabel):
+    """Static display lettering for the shell and destination headings."""
 
-
-_RAINBOW_DARK = (
-    QColor("#ff453a"),  # Red
-    QColor("#ff9f0a"),  # Orange
-    QColor("#ffd60a"),  # Yellow
-    QColor("#30d158"),  # Green
-    QColor("#63e6e2"),  # Mint / Cyan
-    QColor("#0a84ff"),  # Blue
-    QColor("#bf5af2"),  # Purple
-    QColor("#ff375f"),  # Pink / Magenta
-    QColor("#ff453a"),  # Seamless wrap to Red
-)
-
-_RAINBOW_LIGHT = (
-    QColor("#d70015"),  # Red
-    QColor("#c93400"),  # Orange
-    QColor("#b25000"),  # Amber / Yellow
-    QColor("#248a3d"),  # Green
-    QColor("#007d8a"),  # Teal / Cyan
-    QColor("#0055d6"),  # Blue
-    QColor("#7839ee"),  # Purple
-    QColor("#d20f64"),  # Magenta / Pink
-    QColor("#d70015"),  # Seamless wrap to Red
-)
-
-
-class BrandLabel(QWidget):
-    """The Chrysa wordmark: set in the headline style, animated with rainbow colours flowing left to right at 60+ FPS."""
-
-    CYCLE_WIDTH = 96.0  # Rainbow wavelength in pixels
-    SPEED = 64.0  # Pixels per second to the right (full cycle in 1.5s)
-    FRAME_INTERVAL_MS = 15  # ~66.7 FPS, comfortably exceeding 60 FPS
-
-    def __init__(self, text: str = "Chrysa", parent: QWidget | None = None) -> None:
-        super().__init__(parent)
-        self._text = text
-        self.setFixedHeight(30)
-        self.setAccessibleName(text)
-
-        self._start_time = time.monotonic()
-        self._timer = QTimer(self)
-        self._timer.setTimerType(Qt.TimerType.PreciseTimer)
-        self._timer.setInterval(self.FRAME_INTERVAL_MS)
-        self._timer.timeout.connect(self._on_tick)
-
-        if self.isVisible():
-            self._timer.start()
-
-    @property
-    def text(self) -> str:
-        return self._text
-
-    @text.setter
-    def text(self, value: str) -> None:
-        self._text = value
-        self.setAccessibleName(value)
-        self.update()
-
-    def _on_tick(self) -> None:
-        if self.isVisible():
-            self.update()
-        else:
-            self._timer.stop()
-
-    def start_animation(self) -> None:
-        if not self._timer.isActive():
-            self._timer.start()
-
-    def stop_animation(self) -> None:
-        if self._timer.isActive():
-            self._timer.stop()
-
-    def showEvent(self, event) -> None:
-        super().showEvent(event)
-        self.start_animation()
-
-    def hideEvent(self, event) -> None:
-        super().hideEvent(event)
-        self.stop_animation()
-
-    def paintEvent(self, _event) -> None:
-        painter = QPainter(self)
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-        painter.setRenderHint(QPainter.RenderHint.TextAntialiasing)
-        painter.setFont(theme.ui_font(19, QFont.Weight.Bold, -1.0))
-
-        # Horizontal rainbow gradient moving left-to-right over time
-        elapsed = time.monotonic() - self._start_time
-        fm = painter.fontMetrics()
-        text_width = fm.horizontalAdvance(self._text)
-        cycle_width = max(self.CYCLE_WIDTH, text_width * 1.4)
-        offset = (elapsed * self.SPEED) % cycle_width
-
-        is_dark = getattr(theme, "SCHEME", "dark") == "dark"
-        colors = _RAINBOW_DARK if is_dark else _RAINBOW_LIGHT
-
-        gradient = QLinearGradient(10.0 + offset, 0, 10.0 + offset + cycle_width, 0)
-        gradient.setSpread(QGradient.Spread.RepeatSpread)
-        num_stops = len(colors) - 1
-        for i, color in enumerate(colors):
-            gradient.setColorAt(i / num_stops, color)
-
-        painter.setPen(QPen(QBrush(gradient), 1))
-        painter.drawText(
-            self.rect().adjusted(10, 0, 0, 0),
-            Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
-            self._text,
-        )
-        painter.end()
+    def __init__(self, text: str = "Chrysa", parent: QWidget | None = None, *, dark_background: bool = False) -> None:
+        super().__init__(text, parent)
+        self.setFont(theme.display_font(34))
+        self.setContentsMargins(2, 0, 4, 3)
+        self.setObjectName("wordmark")
+        if dark_background:
+            palette = self.palette()
+            palette.setColor(self.foregroundRole(), QColor(theme.SILVER))
+            self.setPalette(palette)
 
 
 def paint_placeholder(painter: QPainter, rect: QRectF, title: str, dark: bool = False) -> None:
@@ -673,8 +543,8 @@ def paint_placeholder(painter: QPainter, rect: QRectF, title: str, dark: bool = 
 
     *dark* forces a dark neutral ground, for places that lay white type over the picture."""
     gradient = QLinearGradient(rect.topLeft(), rect.bottomRight())
-    gradient.setColorAt(0.0, QColor("#3a3a3c") if dark else QColor(theme.SURFACE_HOVER))
-    gradient.setColorAt(1.0, QColor("#232325") if dark else QColor(theme.SURFACE))
+    gradient.setColorAt(0.0, QColor(theme.GRAPHITE_RAISED if dark else theme.SURFACE_HOVER))
+    gradient.setColorAt(1.0, QColor(theme.GRAPHITE if dark else theme.SURFACE))
     painter.fillRect(rect, gradient)
     side = min(rect.width(), rect.height()) * 0.3
     glyph = QRectF(rect.center().x() - side / 2, rect.top() + rect.height() * 0.42 - side / 2, side, side)
@@ -706,6 +576,9 @@ class _RowScroller(QScrollArea):
         start = self._animation.endValue() if running else bar.value()
         target = max(bar.minimum(), min(bar.maximum(), int(start) + pixels))
         self._animation.stop()
+        if theme.reduced_motion():
+            bar.setValue(target)
+            return
         self._animation.setStartValue(bar.value())
         self._animation.setEndValue(target)
         self._animation.start()
@@ -728,33 +601,39 @@ class _RowScroller(QScrollArea):
 class CardRow(QWidget):
     """A titled, horizontally scrolling row of cards."""
 
-    def __init__(self, title: str, poster: bool = False, parent: QWidget | None = None) -> None:
+    def __init__(self, title: str, poster: bool = False, parent: QWidget | None = None, *,
+                 editorial: bool = False) -> None:
         super().__init__(parent)
         self._poster = poster
+        self._editorial = editorial
+        self._card_width = card_width(poster)
+        gutter = theme.EDITORIAL_GUTTER if editorial else theme.SIDE_MARGIN
         self._title = QLabel(title)
-        self._title.setObjectName("rowTitle")
-        self._title.setContentsMargins(theme.SIDE_MARGIN, 0, 0, 0)
-
+        self._title.setObjectName("sectionTitle" if editorial else "rowTitle")
         self._scroller = _RowScroller(poster, self)
         self._strip = QWidget()
         self._strip_layout = QHBoxLayout(self._strip)
-        self._strip_layout.setContentsMargins(theme.SIDE_MARGIN - CARD_INSET, 0, theme.SIDE_MARGIN - CARD_INSET, 0)
-        self._strip_layout.setSpacing(CARD_GAP)
+        self._strip_layout.setContentsMargins(gutter - CARD_INSET, 0, gutter - CARD_INSET, 0)
+        self._strip_layout.setSpacing(10 if editorial else CARD_GAP)
         self._strip_layout.setSizeConstraint(QHBoxLayout.SizeConstraint.SetFixedSize)
         self._scroller.setWidget(self._strip)
 
+        self._left = self._arrow("chevron-left", -1)
+        self._right = self._arrow("chevron-right", +1)
+        header = QHBoxLayout()
+        header.setContentsMargins(gutter, 0, gutter, 0)
+        header.addWidget(self._title)
+        header.addStretch(1)
+        header.addWidget(self._left)
+        header.addWidget(self._right)
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(10)
-        layout.addWidget(self._title)
+        layout.addLayout(header)
         layout.addWidget(self._scroller)
-
-        self._left = self._arrow("chevron-left", -1)
-        self._right = self._arrow("chevron-right", +1)
         bar = self._scroller.horizontalScrollBar()
         bar.valueChanged.connect(self._update_arrows)
         bar.rangeChanged.connect(self._update_arrows)
-        self.setAttribute(Qt.WidgetAttribute.WA_Hover)
         self._cards: list[MediaCard] = []
 
     def _arrow(self, icon_name: str, direction: int) -> QToolButton:
@@ -762,7 +641,9 @@ class CardRow(QWidget):
         button.setIcon(icons.icon(icon_name))
         button.setIconSize(QSize(18, 18))
         button.setCursor(Qt.CursorShape.PointingHandCursor)
-        button.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        button.setFocusPolicy(Qt.FocusPolicy.TabFocus)
+        button.setFixedSize(34, 30)
+        button.setAccessibleName("Next titles" if direction > 0 else "Previous titles")
         button.setObjectName("rowArrow")
         button.setProperty("iconName", icon_name)
         button.clicked.connect(lambda: self._scroller.glide(direction * self._page()))
@@ -775,7 +656,7 @@ class CardRow(QWidget):
 
     def _page(self) -> int:
         """Scroll distance for one arrow click: whole cards, most of the viewport."""
-        step = card_width(self._poster) + CARD_GAP
+        step = self._card_width + self._strip_layout.spacing()
         return max(step, (self._scroller.viewport().width() - theme.SIDE_MARGIN) // step * step)
 
     def set_cards(self, cards: list[MediaCard]) -> None:
@@ -784,7 +665,7 @@ class CardRow(QWidget):
             discard(card)
         self._cards = cards
         for card in cards:
-            card.set_card_size(card_width(self._poster), card_height(card_width(self._poster), self._poster))
+            card.set_card_size(self._card_width, card_height(self._card_width, self._poster))
             self._strip_layout.addWidget(card)
         self._strip.adjustSize()
         self.setVisible(bool(cards))
@@ -793,41 +674,43 @@ class CardRow(QWidget):
     def cards(self) -> list[MediaCard]:
         return self._cards
 
+    def set_title(self, title: str) -> None:
+        self._title.setText(title)
+
     def resizeEvent(self, event) -> None:
         super().resizeEvent(event)
-        top = self._scroller.geometry().top()
-        height = picture_height(card_width(self._poster), self._poster)  # the picture, not the caption
-        width = theme.SIDE_MARGIN - 6
-        self._left.setGeometry(4, top + CARD_INSET, width, height)
-        self._right.setGeometry(self.width() - width - 4, top + CARD_INSET, width, height)
-        self._update_arrows()
-
-    def enterEvent(self, event) -> None:
-        super().enterEvent(event)
-        self._update_arrows()
-
-    def leaveEvent(self, event) -> None:
-        super().leaveEvent(event)
+        if self._editorial:
+            available = max(1, self.width() - 2 * theme.EDITORIAL_GUTTER)
+            gap = self._strip_layout.spacing()
+            columns = max(2, round(available / (296 if self._poster else 445)))  # posters match the grid
+            self._card_width = (available + 2 * CARD_INSET - (columns - 1) * gap) // columns
+            height = card_height(self._card_width, self._poster)
+            self._scroller.setFixedHeight(height)
+            self._scroller._step = self._card_width + gap
+            for card in self._cards:
+                card.set_card_size(self._card_width, height)
+            self._strip.adjustSize()
         self._update_arrows()
 
     def _update_arrows(self, *_args) -> None:
         bar = self._scroller.horizontalScrollBar()
-        hovered = self.underMouse()
-        self._left.setVisible(hovered and bar.value() > bar.minimum())
-        self._right.setVisible(hovered and bar.value() < bar.maximum())
-        self._left.raise_()
-        self._right.raise_()
+        scrollable = bar.maximum() > bar.minimum()
+        self._left.setVisible(scrollable)
+        self._right.setVisible(scrollable)
+        self._left.setEnabled(bar.value() > bar.minimum())
+        self._right.setEnabled(bar.value() < bar.maximum())
 
 
 class CardGrid(QWidget):
     """Cards laid out in as many equal columns as the width allows."""
 
-    def __init__(self, poster: bool = False, parent: QWidget | None = None) -> None:
+    def __init__(self, poster: bool = False, parent: QWidget | None = None, *, editorial: bool = False) -> None:
         super().__init__(parent)
         self._poster = poster
         self._cards: list[MediaCard] = []
-        self._gap = CARD_GAP
-        self._row_gap = 6
+        self._gap = 16 if editorial else CARD_GAP
+        self._row_gap = 22 if editorial else 6
+        self._target_width = 296 if editorial else card_width(poster)
         self._laid_out_for = (-1, -1)
 
     def set_cards(self, cards: list[MediaCard]) -> None:
@@ -855,7 +738,7 @@ class CardGrid(QWidget):
         if not self._cards or width <= 0:
             self.setFixedHeight(0)
             return
-        columns = max(2, round((width + self._gap) / (card_width(self._poster) + self._gap)))
+        columns = max(2, round((width + self._gap) / (self._target_width + self._gap)))
         each = (width - (columns - 1) * self._gap) // columns
         height = card_height(each, self._poster)
         for index, card in enumerate(self._cards):

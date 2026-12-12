@@ -18,7 +18,7 @@ class ToggleSwitch(QAbstractButton):
         self.setCheckable(True)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setFocusPolicy(Qt.FocusPolicy.TabFocus)
-        self.setFixedSize(QSize(76, 40))
+        self.setFixedSize(QSize(48, 27))
         self._position = 0.0  # 0 = left, 1 = right
         self._animation = QPropertyAnimation(self, b"position", self)
         self._animation.setDuration(theme.ms("quick"))
@@ -26,10 +26,13 @@ class ToggleSwitch(QAbstractButton):
         self.toggled.connect(self._animate)
 
     def sizeHint(self) -> QSize:
-        return QSize(76, 40)
+        return QSize(48, 27)
 
     def _animate(self, checked: bool) -> None:
         self._animation.stop()
+        if theme.reduced_motion():
+            self._set_position(float(checked))
+            return
         self._animation.setStartValue(self._position)
         self._animation.setEndValue(1.0 if checked else 0.0)
         self._animation.start()
@@ -63,7 +66,7 @@ class ToggleSwitch(QAbstractButton):
         diameter = rect.height() - 8
         x = rect.left() + 4 + (rect.width() - diameter - 8) * self._position
         painter.setPen(Qt.PenStyle.NoPen)
-        painter.setBrush(QColor(theme.ACCENT if self.isEnabled() else theme.BORDER))
+        painter.setBrush(QColor(theme.ACCENT if self.isChecked() and self.isEnabled() else theme.ICON_IDLE))
         painter.drawEllipse(QRectF(x, rect.top() + 4, diameter, diameter))
 
 
@@ -154,7 +157,7 @@ class SegmentedControl(QAbstractButton):
         painter.drawRoundedRect(track, radius, radius)
         half = track.width() / 2
         thumb = QRectF(track.left() + 2 + (half - 2) * self._position, track.top() + 2, half - 2, track.height() - 4)
-        painter.setBrush(QColor("#636366") if theme.SCHEME == "dark" else QColor("#ffffff"))
+        painter.setBrush(QColor(theme.SURFACE_HOVER))
         painter.drawRoundedRect(thumb, radius - 2, radius - 2)
         if self.hasFocus() and self._ring:
             painter.setBrush(Qt.BrushStyle.NoBrush)
@@ -166,7 +169,7 @@ class SegmentedControl(QAbstractButton):
         for index, text in enumerate(self._labels):
             cell = QRectF(track.left() + half * index, track.top(), half, track.height())
             active = self.isChecked() == bool(index)
-            painter.setPen(QColor(theme.TEXT if active else theme.TEXT_MUTED))
+            painter.setPen(QColor(theme.ACCENT if active else theme.TEXT_DIM))
             painter.drawText(cell, Qt.AlignmentFlag.AlignCenter, text)
         painter.end()
 
@@ -186,7 +189,7 @@ class DestinationControl(QWidget):
     """
 
     currentChanged = pyqtSignal(int)
-    PAD = 18  # horizontal room either side of the widest label
+    PAD = 28  # horizontal room either side of the widest label
 
     def __init__(self, labels: list[str] | tuple[str, ...], parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -200,23 +203,23 @@ class DestinationControl(QWidget):
         self.setFocusPolicy(Qt.FocusPolicy.TabFocus)
         self.setMouseTracking(True)
         self.setAttribute(Qt.WidgetAttribute.WA_Hover)
-        self.setFixedHeight(32)
+        self.setFixedHeight(38)
         self.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
         self._animation = QPropertyAnimation(self, b"position", self)
         self._animation.setEasingCurve(QEasingCurve.Type.OutCubic)
 
     # ---- geometry
     def _font(self, text: str) -> QFont:
-        font = theme.type_font("bodyEmphasis")
+        font = theme.ui_font(11, QFont.Weight.DemiBold)
         if text.isupper() and len(text) > 1:  # all capitals read better with a little air between them
-            font.setLetterSpacing(QFont.SpacingType.AbsoluteSpacing, 0.6)
+            font.setLetterSpacing(QFont.SpacingType.AbsoluteSpacing, 2.0)
         return font
 
     def _segment_width(self) -> int:
         return max(QFontMetrics(self._font(text)).horizontalAdvance(text) for text in self._labels) + 2 * self.PAD
 
     def sizeHint(self) -> QSize:
-        return QSize(self._segment_width() * len(self._labels) + 6, 32)
+        return QSize(self._segment_width() * len(self._labels) + 6, 38)
 
     def minimumSizeHint(self) -> QSize:
         return self.sizeHint()
@@ -251,7 +254,7 @@ class DestinationControl(QWidget):
         self.setAccessibleDescription(self._labels[index])
         self._animation.stop()
         distance = abs(index - self._position)
-        if animate and distance > 0.001 and self.isVisible():
+        if animate and distance > 0.001 and self.isVisible() and not theme.reduced_motion():
             # Longer trips take a little longer, so the speed (not just the time) feels the same.
             self._animation.setDuration(theme.ms(min(300, 170 + int(70 * distance))))
             self._animation.setStartValue(self._position)
@@ -324,24 +327,15 @@ class DestinationControl(QWidget):
         track = self._track()
         radius = theme.RADIUS_S + 2
         painter.setPen(Qt.PenStyle.NoPen)
-        painter.setBrush(_tint(0.09))
-        painter.drawRoundedRect(track, radius, radius)
-        for cell_index in {self._hover, self._pressed} - {-1}:
-            if abs(cell_index - self._position) > 0.5:  # feedback on segments the thumb is not covering
-                painter.setBrush(_tint(0.09 if cell_index == self._pressed else 0.05))
-                painter.drawRoundedRect(self._cell(cell_index), radius - 2, radius - 2)
         thumb = self._cell(self._position)
-        if self._pressed >= 0 and abs(self._pressed - self._position) < 0.5:
-            thumb = thumb.adjusted(1, 1, -1, -1)  # a pressed thumb sinks a touch
-        painter.setBrush(QColor("#636366") if theme.SCHEME == "dark" else QColor("#ffffff"))
-        painter.drawRoundedRect(thumb, radius - 2, radius - 2)
+        painter.fillRect(QRectF(thumb.left() + 23, thumb.bottom() - 1, thumb.width() - 46, 1.5), QColor(theme.ACCENT))
         if self.hasFocus() and self._ring:
             painter.setBrush(Qt.BrushStyle.NoBrush)
             ring = QColor(theme.ACCENT)
             ring.setAlphaF(0.85)
             painter.setPen(QPen(ring, 2))
             painter.drawRoundedRect(track.adjusted(-0.5, -0.5, 0.5, 0.5), radius, radius)
-        muted, strong = QColor(theme.TEXT_MUTED), QColor(theme.TEXT)
+        muted, strong = QColor(theme.TEXT_DIM), QColor(theme.ACCENT)
         for index, text in enumerate(self._labels):
             near = max(0.0, 1.0 - abs(index - self._position))  # 1 under the thumb, 0 a segment away
             if index == self._hover and near < 0.5:
@@ -353,7 +347,7 @@ class DestinationControl(QWidget):
             )
             painter.setPen(colour)
             painter.setFont(self._font(text))
-            painter.drawText(self._cell(index), Qt.AlignmentFlag.AlignCenter, text)
+            painter.drawText(self._cell(index), Qt.AlignmentFlag.AlignCenter, text.upper())
         painter.end()
 
 

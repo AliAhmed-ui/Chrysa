@@ -93,7 +93,73 @@ SOMNIUM reload 7 ms.
 **Full suite after Phase 1: 569 tests, OK (3 skipped), 399 s** (baseline was 513). C++:
 `somnium-worker-tests` 58 checks, 0 failed.
 
-## Next: Phase 2 — scenes and dialogue (not started)
+## Amendment: shared local intelligence (2026-12-06) — audit done, decision pending
+
+Joker audited read-only (nothing in `~/Desktop/tools/joker` was changed). Findings in
+`docs/SOMNIUM_SHARED_INTELLIGENCE.md`: Hermes-3-Llama-3.1-8B Q4_K_M, llama.cpp b12189 CUDA, one slot,
+4096 context, 16/33 layers on GPU (~2.7 GB VRAM), ~9 tok/s, text only, no embeddings, server on a random
+loopback port owned by Joker and gone when Joker closes. Consequences: no LLM on keystroke paths; image-text
+embeddings and speech need specialised models; true single-instance sharing needs either a Joker change
+(approval required) or an independent broker. Feature classification and options are in that document.
+Phase 2 is deterministic and is not blocked by this.
+
+Second amendment (same day): specialised models allowed wherever better; Chrysa outranks Joker at every AI
+level; dynamic, verified VRAM arbitration; central model orchestrator. Design revised (SHARED_INTELLIGENCE §11):
+Chrysa-owned orchestrator, Joker asked to yield through its existing D-Bus `llm unload`. One small Joker change
+(`joker-ctl llm yield|resume`, dead-man timer 15 min) was **approved and made**; Joker suite 303 passed; live-GPU behaviour not yet observed. Orchestrator lands with Phase 3.
+
+## Phase 2 — in progress (started 2026-12-06)
+
+Done (deterministic, no model):
+
+* **Dialogue index** (`chrysa/somnium/dialogue.py`, schema v2 in `store.py`): text subtitle tracks (embedded via
+  ffmpeg, sidecar/`Subs` files via `chrysa/subtitles.py` discovery; bitmap tracks skipped, they need OCR) parsed from
+  SRT / WebVTT / ASS, UTF-8/16/cp1252, markup stripped, stored as cues (words and times only) in an FTS5 table with
+  diacritic folding and 2-/3-character prefix indexes. `fts_query` turns typed text into a safe expression (AND,
+  "quoted phrase", prefix on the word being typed).
+* **Engine stage** `dialogue`: runs in Chrysa on its own thread (nice 10 ffmpeg), after the worker's stages, honours
+  pause/hold/cancel/clear-cache/shutdown, an unreadable subtitle never fails a title, and titles analysed before this
+  stage existed are queued once at start-up.
+* **Search** `SomniumStore.dialogue_search` → `(hits, broad)`: one hit per moment even if two tracks carry it; ranked
+  by bm25 up to 5000 matches, beyond that cut off unranked and flagged `broad` (bm25 over every match of a common word
+  measured ~170 ms on 450k cues; the rowid-restricted two-phase alternative measured 12–20 s and was rejected).
+* Tests: `tests/test_somnium_dialogue.py` (14, incl. a real ffmpeg embedded+sidecar extraction, and < 50 ms for
+  broad and narrow queries on a synthetic 450k-cue index). Existing Somnium tests: still passing (49 in the three
+  Somnium modules).
+
+* **Dialogue Search UI** (`somnium_page.py`, `somnium_service.search_dialogue`): a search field above the SOMNIUM
+  overview; typing (140 ms debounce) replaces the overview with ranked lines, the searched words in bold, title and
+  timecode under each. Click or Enter (top result) plays from the line minus a lead-in (default 3 s, setting
+  `somnium_dialogue_lead_in`, 0-30). Spoiler protection hides lines past the limit of unfinished titles and says how
+  many; "still being read" / "no lines match" / "add another word" notes. Results survive background refreshes; Esc
+  clears. 2 UI tests; checked in an offscreen render (a first version collapsed wrapped quotes because a QPushButton
+  ignores its layout's height; rows are now plain widgets).
+
+* **Shots stage** (`native/somnium-worker/src/shots.cpp`, engine stage `shots`, schema v3 `shots` table): dense
+  64x36 decode at 6/s in 240 s checkpointed segments; cuts, fades through black and dissolves from a luma
+  histogram + 4x4 colour layout; a 64-byte signature per shot. Measured on 42 known transitions in clips built
+  from real library footage: recall 0.93 (cuts 19/21, dissolves 13/14, fades 7/7); precision not measurable with
+  that set (unlabelled real cuts inside the pieces). Heat (2 h 50): 1995 shots, ~15.6 min CPU (~11x real time).
+  Backlog titles requeue one at a time when the queue is otherwise empty. C++ 74 checks pass; Python worker tests
+  include a cut-clip + resume test. Details and limits in `SOMNIUM_ANALYSIS.md`.
+
+* **Scene Explorer and visual sequences**: movie details, episode rows and SOMNIUM's title sheets open a
+  chronological contact sheet. Related adjacent shots are grouped by their measured appearance. Switch
+  to individual shots, view cached pictures and available text excerpts, or click through to playback.
+  Spoiler protection limits both the pictures and the excerpts. Images load only for the visible rows.
+* **Timeline thumbnails**: the independent C++ `timeline` stage measures and stores small JPEGs at
+  a two-second interval on short titles, with coarser sampling over long titles. It checkpoints after
+  each batch and shares the frame cache. The player decodes the nearest cached picture at or before
+  the cursor on the artwork thread pool.
+* **Shot detection v2**: normalised luma-pattern comparison helps identify low-light cuts and rejects
+  sustained motion. On four hand-labelled 12-second excerpts with five hard cuts, five matched
+  within 0.25 s and one extra cut was reported (F1 0.91, up from 0.20 on those same excerpts). This
+  small set was used to tune the change. It cannot establish accuracy across the entire library.
+* **Remaining Phase 2 validation**: full-library dialogue latency and cue-to-VLC offset. The live
+  library database had 302 items and zero indexed cues when inspected. Existing FTS tests cover a
+  generated index of 450,000 cues.
+
+### Phase 2 plan (original)
 
 1. **Shot boundaries.** A new worker stage `shots`: low-resolution (e.g. 160 px, gray + coarse
    chroma) dense decode at 6–8 fps through a single ffmpeg pipe (`-vf fps=…,scale=…`). Adaptive content
@@ -114,3 +180,210 @@ SOMNIUM reload 7 ms.
 
 Acceptance for Phase 2: shot-detection F1 on a hand-labelled set of real clips (report the numbers);
 dialogue search latency < 50 ms on the full library; cue-to-playback offset within ±0.5 s.
+
+## Phase 3 — local visual search and transcription
+
+* Scene Search uses the separate image and text towers of CLIP ViT-B/32. The optional installer
+  verifies 155.85 MB of weights and tokenizer data, and installs the CPU runtime under Chrysa’s
+  data directory. Indexing samples at most 96 frames per title. SQLite stores normalized float16
+  vectors with the model version and timestamps. Queries are local, filterable by media type,
+  watch status, title/series, season and year, with spoiler limits applied before ranking.
+* Whisper base multilingual Q5_1 runs through a local whisper.cpp 1.9.6 build. Transcription is
+  explicitly queued per title when there is no indexed original text track. It checkpoints the
+  timestamped cues after each bounded audio chunk. Generated subtitles appear under their own name
+  in playback and can be exported as SRT or WebVTT. The player has a manual per-title subtitle delay.
+* CPU measurements on this computer: CLIP encoded 12 frames in 1.05 s in one run, and took 0.56–0.59 s
+  per text query. In a separate run while tests were active, the text process peaked at 158 MiB
+  and the vision process at 210 MiB. Three of four hand-picked real-video queries ranked the expected
+  excerpt first. The bar query did not. This is an initial quality check on 12 frames, not a
+  full-library evaluation.
+* Whisper detected English and transcribed the 11-second JFK fixture in 4.41 s at 195 MiB peak RSS.
+  With a known 5 s silence inserted before the same speech, the first cue started at 4.98 s after
+  compensating for the exact amount of leading silence removed. This checks the trimming offset on
+  one fixture. Synchronization in mixed music and dialogue still needs broader validation.
+* CPU inference keeps both models out of shared GPU memory. Somnium can hold background work when
+  graphics are busy where AMD sysfs or active NVIDIA telemetry is available. CUDA or GPU model
+  providers and the Joker yield workflow have not been validated here.
+
+## Phase 4 — cinematic understanding
+
+* The native audio stage measures silence, level spread, integrated loudness and true peak in the
+  first audio track. Cinematic DNA combines available measurements with shot timings, colour and
+  subtitle coverage. Atmosphere suggestions can be corrected, including removing all labels.
+* The Library shows one populated Atmosphere shelf. Movie and episode details open Cinematic DNA and
+  Find Similar. Similarity uses available profiles and optional CLIP centroids, with explanations
+  drawn from the ranking signals. The Library currently stores no usable director, cast, or genre
+  fields for this ranking.
+
+## Phase 5 — playback
+
+* The Apple player supports configurable resume rewind, dialogue replay with temporary subtitles,
+  original and generated chapters, timeline preview, favourite moments, loudness normalization and
+  a speech-frequency equalizer. Playback retains the established progress and Skip Intro behavior.
+* Explicitly activated silent previews combine early, separated indexed moments into a small
+  local video. A separate configurable LRU budget controls previews. A real test preview contained
+  only a video stream and matched its four-second requested cut length.
+* Skip Recap requires an opening recap announcement and four visually reused shots from the previous
+  episode. Manual recap markers take precedence. Skip Credits uses labelled chapters or a late
+  credits caption corroborated by a credit-card image signature. It preserves identified following
+  content. General detection of unlabelled credits and recap detection without those signals remain open.
+
+## Phase 6 — Personal Cinema Curator
+
+Curated Library collections use actual time watched, completed titles, explicit feedback, recency and
+measured similarity. The nearest recommended titles are balanced across release decades where available.
+Unfinished titles are not treated as dislikes. Curator preferences can be disabled or reset independently
+of the Library progress, and analysis cache clearing preserves saved moments, notes and feedback.
+
+## Phase 7 — verification status
+
+Offscreen Qt renders were inspected for Scene Explorer, visual search and the scrolling Settings
+dialog. A small real-video corpus was used for shot and image-search checks. Full-library visual
+search quality, real-library dialogue latency, long playback on the live GNOME display and GPU
+inference remain unverified. The two optional model packs used for benchmarking were installed in
+scratch space. Chrysa’s actual model directory was left available for explicit installation in Settings.
+
+The expanded full suite ran 605 tests with 3 skips and no failures. A subsequent 36-test run passed
+after the final scene-search layout, transcription timing and skip-evidence adjustments. The rebuilt
+native worker passed 74 checks. In an isolated end-to-end run, a short video reached its probe, frames,
+audio, shots, timeline, dialogue, Cinematic DNA and vision results in 6.13 s. Explicit transcription then
+produced a searchable English track by 10.64 s total. SQLite reported `ok` from `integrity_check`.
+
+## Chrysa Signature
+
+The redesign uses the expanded Somnium working tree as its functional baseline. Signature replaces
+the active appearance picker and animated theme scenery with one palette and bundled Inter and
+Cormorant Garamond. The branch stays on `redesign/chrysa-signature`.
+
+- **Shell and Chrysa.** The three-position navigation keeps its order, accessibility and keyboard
+  semantics. The Library has a responsive feature stage, aligned shelves, quieter artwork cards
+  and shared movie and series detail headers. The featured title has separate Details and title
+  actions. The Activity log is collapsed initially and opens from the Library rail.
+- **Veil.** Discovery and Paste Link share a header. Search results retain their ranked order by
+  default. Title A–Z is a display option. The selected release has a direct download button,
+  a scrollable diagnostics disclosure and a visible warning when the candidate carries one.
+  Progress, validation and recovery actions use the existing pipeline.
+- **Somnium.** Graphite surfaces, keyboard-operable contact sheets, editorial dialogue, timecodes
+  and the revised Cinematic DNA view sit on the existing analysis service. The settings dialogue
+  groups controls into preferences, queue and storage, and engine and models.
+- **Playback.** Native title and transport overlays slide in and hide on idle. Captures separate
+  the Qt chrome from the decoded libVLC frame. Timeline previews and playback commands continue
+  through the existing player.
+- **Review.** The compact Veil selection panel initially clipped the expanded report when a
+  download was visible. It now scrolls and preserves the report's minimum height. Focused
+  regression coverage protects the minimum layout, release ordering, and unchanged legacy wordmark.
+
+See the [Signature design system](SIGNATURE_DESIGN_SYSTEM.md) and [visual QA captures](docs/signature-screenshots/README.md).
+
+Verification completed with 602 Python tests discovered, 3 skipped and zero failures. The
+pre-redesign baseline discovered 607 tests with 2 skipped and zero failures. The focused
+Veil rerun passed 55 tests after the last layout adjustment. The freshly compiled native worker
+passed all 74 checks. Offscreen captures cover 1280×720, 1920×1080 and 2560×1440. Live XWayland
+checks covered a windowed and maximized shell, fullscreen playback and a silent preview. The
+Signature application is open for inspection.
+
+## Signature structural layout
+
+The library sidebar is gone. The shared header centres an unboxed destination control and carries
+search, activity and settings. Library Management and Watch Analytics are grouped under Settings.
+The library uses a full-width feature with a local synopsis and spoiler-safe art selection. The
+responsive resume shelf and one filtered poster collection replace the previous catalogue rows.
+Veil separates its editorial masthead and search command from the release results. Somnium opens
+on its contact sheet with a reference monitor beside it.
+
+Live visual review prompted a shorter feature stage, a seamless artwork fade, and keyboard
+regression coverage for header shortcuts and card actions. The [structural comparison and live
+interaction captures](docs/signature-layout/README.md) document the result.
+
+Regression verification discovered 602 tests with 3 skips and zero failures. After the final
+focus fixes, the focused UI suite passed 96 tests. The native worker passed all 74 checks.
+The redesigned application is open on GNOME Wayland through XWayland.
+
+## Signature follow-up (2026-12-12, after the structural layout entry)
+
+Codex continued after the entry above without recording it. Found in the working tree:
+
+- **Grouped Collection.** The Library's single poster collection is now "The Collection" with three
+  `CardGrid` sections in fixed order: Shows, Movies, Others (`pages.py`, `collection_grids`). Expandable
+  search returns to the grouped collection. Tests: `test_home_collection_groups_shows_movies_and_others_in_order`,
+  `test_expandable_search_returns_to_the_grouped_collection`.
+- **Library tools in the header.** A "Library tools" text button sits in the shared header, visible only
+  in Chrysa. It opens the library menu (fetch details and subtitles, folders, rescan) plus Watch Analytics
+  (`main_window.py`, `_show_library_tools_menu`). The same actions stay under Settings. Test:
+  `test_management_actions_and_activity_are_contextual`.
+- `SIGNATURE_DESIGN_SYSTEM.md` describes both features. `theme.py`, `pages.py`, `main_window.py` and the
+  two UI test modules were the last files edited (16:36–16:39).
+
+Verification (Claude, 2026-12-12): the focused UI modules (`test_apple_ui_smoke`, `test_somnium_ui`,
+`test_apple_download_mode`, `test_browse_ui`, `test_brand_label`, `test_apple_theme_manager`,
+`test_apple_paste_link`) ran **104 tests, OK, 37 s** offscreen. The full suite and the native worker
+were **not** re-run after these changes. Nobody has looked at a rendered capture of the grouped
+Collection or the Library tools button yet. Neither appears in `docs/signature-layout/`.
+
+Housekeeping: an untracked file named `erve Somnium before Signature redesign"` in the repo root holds
+`less` help text. It came from a mistyped git command and can be deleted. Nothing is committed: the
+Signature and Phase 2–7 work exists only as uncommitted changes on `redesign/chrysa-signature`.
+
+## Posters for downloads (Claude, 2026-12-12)
+
+- **When a Veil download starts or resumes**, the release name is classified (`releases.classify`) and the
+  poster of its movie (Wikipedia) or show (TVMaze) is fetched into `metadata/poster-<movie|show>-<slug>[-year].jpg`
+  unless that file is already there (`chrysa/posters.py`, `PosterService` in `ui_apple/services.py`, one lookup
+  at a time on its own thread). Pasted links are skipped.
+- **When the download lands**, the scan that admits it is followed by `posters.attach` for exactly the
+  admitted paths (`Library.media_under`). A movie or the episode's show gets the cached poster, or one is
+  looked up then. A title that already has a poster (a cover file beside the media or one from Fetch Details)
+  is left alone. `set_show_poster` / `set_media_poster` write only the poster column. New rows are dated 0, so
+  *Fetch Details* still fills in plots later. Fetch Details no longer clears a poster when it finds nothing.
+- **Continue Watching** is a 2:3 poster shelf sized like the Collection grid. Episodes show their series'
+  poster. A title without a poster gets the typographic cover instead of a video frame. The hero carousel is
+  unchanged.
+- Tests: `tests/test_posters.py` (10) plus two in `test_apple_ui_smoke` (poster cards, and the download → lookup
+  → attach wiring). `CHRYSA_NO_POSTER_FETCH=1` (set in `tests/helpers.py`) keeps test windows offline. Live check:
+  the real services returned the right posters for Heat, Arrival, Spider-Man No Way Home, Breaking Bad and The
+  Bear (lower-case release titles), checked by eye. An offscreen render of the real library confirmed the poster shelf.
+- Full suite after this change: **616 tests, OK (3 skipped), 414 s**. Not yet observed: a real Veil download end
+  to end in the running app.
+
+## Veil orb and release details, launch updates, yt-dlp updates, run.sh (Claude, 2026-12-12)
+
+- **Veil.** The Signature redesign had dropped the scraping orb (`chrysa/orb.py`) and the results' health line.
+  Both are back: the orb fills the empty results list while a search runs. Rows have three lines again: title,
+  release spec (plus a warning note), and size · health · seeds/peers · source in their tones
+  (`presentation.status_segments`). The *Release details* report is open from the start and fills the selection pane.
+- **Chrysa updates.** The check now runs at **every launch** (5 s after the window opens) instead of once a day,
+  and never installs on its own. `check_for_update(apply=False)` now reports BLOCKED for local edits or commits,
+  so the prompt only offers what it can install. AVAILABLE brings up "Update and Restart / Later". Accepting runs
+  the fast-forward, installs changed requirements (`_install_requirements`; the Windows shortcut skips run.sh)
+  and restarts with `restart_command()` (run.sh on Linux/macOS, pythonw on Windows). The new copy waits up to
+  30 s for the old one's lock (`CHRYSA_RESTARTED`). A ZIP copy is offered "Open Download Page". The menu item
+  is now *Check for Updates at Launch*.
+- **yt-dlp updates.** `updater.update_ytdlp` runs at every launch. It lists yt-dlp's release tags. If the
+  checkout's last commit is older than the newest release and has no local edits, it fetches that tag (shallow
+  only for a shallow clone) and fast-forwards the branch, or checks the tag out detached. A missing checkout is
+  cloned at the newest release. On UPDATED a desktop notification "Veil is Updated" appears
+  (`ui_apple/notify.py`: notify-send, or a tray message elsewhere).
+  Live check on copies: fresh clone 16 s, 2026.10.26 → 2026.12.06 in 3.8 s, then "current" in 1.1 s; a full clone
+  stays full and on `master`. (A first version fetched with --depth 1 and made a full clone shallow; fixed and tested.)
+- **run.sh.** System packages now include git, cmake, ninja and a C++ compiler on apt/dnf/pacman/zypper, for
+  Somnium's engine and the Whisper build. yt-dlp is cloned at its newest release. A new step,
+  `install_somnium_models`, offers the CLIP + Whisper packs once in a terminal; the answer is remembered, and
+  `--with-models` / `--without-models` answer it up front. It uses the new `python -m chrysa.somnium.models
+  --install|--status`. The header documents the one-line install and the automatic updates.
+  `./run.sh --setup-only --skip-system-deps --without-models` completed here. shellcheck is not installed and was not run.
+- Tests: updater +7 (dry run blocked, requirements, five yt-dlp cases against real throwaway repos), UI +4 (offer →
+  install → restart, decline, Veil notification, restart command), Veil +2 (orb, rows). A real bug was found
+  and fixed: the prompt's "Update" was ignored while the check's thread was still finishing.
+- Full suite: **628 tests, 1 failure, 3 skipped, 375 s**. The failure was `test_skip_control.AppleControl.test_hidden_until_asked_and_gone_after_dismissal`: an animation sat at 0.98 instead of 1.0 when the check ran. That code was not touched and the test passed in the previous full run. The module passed alone 3/3 times, so it is timing-dependent under load.
+- Not yet observed: the prompt and restart against the real GitHub repo (this checkout has uncommitted
+  changes, so it reports BLOCKED), the notification on the live desktop, and run.sh on a fresh machine or Windows.
+
+### Next
+
+1. Run the full suite and `somnium-worker-tests`.
+2. Render and inspect the grouped Collection and the header at 1280×720 and 1920×1080. Add the captures
+   to `docs/signature-layout/`.
+3. Delete the stray file and commit the branch in logical pieces (Somnium Phases 2–7 first, then
+   Signature).
+4. Phase 2–7 items that are still open: full-library dialogue latency and cue-to-VLC offset, full-library
+   visual search quality, GPU inference and the Joker yield workflow on live hardware.

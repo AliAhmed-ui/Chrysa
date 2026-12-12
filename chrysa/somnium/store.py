@@ -22,8 +22,9 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from ..database import _statements
+from .dialogue import Cue
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 7
 
 # Item states, as shown in Settings ▸ Somnium ▸ Analysis Queue.
 PENDING = "pending"          # registered, not looked at yet
@@ -110,6 +111,77 @@ CREATE TABLE IF NOT EXISTS frames (
     UNIQUE (asset_id, time)
 );
 CREATE INDEX IF NOT EXISTS frames_by_asset ON frames(asset_id, time);
+
+-- Dialogue (schema 2): one row per subtitle track that was read, and every cue in an FTS5 index.
+-- Only the words and their times are kept, never the subtitle file.
+CREATE TABLE IF NOT EXISTS subtitle_tracks (
+    id             INTEGER PRIMARY KEY AUTOINCREMENT,
+    asset_id       INTEGER NOT NULL REFERENCES assets(id) ON DELETE CASCADE,
+    kind           TEXT NOT NULL,             -- embedded | external
+    ref            TEXT NOT NULL,             -- stream index, or the file path
+    language       TEXT NOT NULL DEFAULT '',
+    label          TEXT NOT NULL DEFAULT '',
+    cue_count      INTEGER NOT NULL,
+    version        INTEGER NOT NULL,
+    updated_at     REAL NOT NULL,
+    UNIQUE (asset_id, kind, ref)
+);
+-- Shots (schema 3): where the picture changes, and each shot's mean look (a 64-byte signature) for grouping.
+CREATE TABLE IF NOT EXISTS shots (
+    asset_id       INTEGER NOT NULL REFERENCES assets(id) ON DELETE CASCADE,
+    idx            INTEGER NOT NULL,
+    start          REAL NOT NULL,
+    end            REAL NOT NULL,
+    kind           TEXT NOT NULL,             -- start | cut | fade | dissolve (how this shot began)
+    sig            BLOB NOT NULL,
+    PRIMARY KEY (asset_id, idx)
+) WITHOUT ROWID;
+CREATE VIRTUAL TABLE IF NOT EXISTS cues USING fts5(
+    text, track_id UNINDEXED, start UNINDEXED, end UNINDEXED,
+    tokenize = 'unicode61 remove_diacritics 2', prefix = '2 3'
+);
+CREATE TABLE IF NOT EXISTS subtitle_ranges (
+    track_id       INTEGER PRIMARY KEY REFERENCES subtitle_tracks(id) ON DELETE CASCADE,
+    first_cue      INTEGER NOT NULL,
+    last_cue       INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS timeline_frames (
+    asset_id       INTEGER NOT NULL REFERENCES assets(id) ON DELETE CASCADE,
+    time           REAL NOT NULL,
+    path           TEXT NOT NULL,
+    appeal         REAL NOT NULL,
+    PRIMARY KEY (asset_id, time)
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS scene_embeddings (
+    asset_id       INTEGER NOT NULL REFERENCES assets(id) ON DELETE CASCADE,
+    version        INTEGER NOT NULL,
+    time           REAL NOT NULL,
+    path           TEXT NOT NULL,
+    vector         BLOB NOT NULL,
+    PRIMARY KEY (asset_id, version, time)
+) WITHOUT ROWID;
+-- Personal moments survive clearing analysis and deleting regenerable assets.
+CREATE TABLE IF NOT EXISTS favourite_moments (
+    id             INTEGER PRIMARY KEY AUTOINCREMENT,
+    media_id       INTEGER NOT NULL,
+    media_path     TEXT NOT NULL,
+    time           REAL NOT NULL,
+    end_time       REAL,
+    title          TEXT NOT NULL,
+    note           TEXT NOT NULL,
+    saved_at       REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS curator_feedback (
+    media_id       INTEGER PRIMARY KEY,
+    vote           INTEGER NOT NULL CHECK (vote IN (-1, 1))
+);
+CREATE TABLE IF NOT EXISTS curator_sessions (
+    id             INTEGER PRIMARY KEY AUTOINCREMENT,
+    media_id       INTEGER NOT NULL,
+    started        REAL NOT NULL,
+    seconds        REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS curator_sessions_recent ON curator_sessions(started DESC);
 """
 
 
@@ -164,6 +236,45 @@ class Frame:
     duration: float
     hero_path: str | None = None   # a screen-wide rendering of this asset's best frame
     hero_time: float | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class Shot:
+    index: int
+    start: float
+    end: float
+    kind: str
+    signature: bytes
+
+
+@dataclass(frozen=True, slots=True)
+class TimelineFrame:
+    time: float
+    path: str
+    appeal: float
+
+
+@dataclass(frozen=True, slots=True)
+class FavouriteMoment:
+    id: int
+    media_id: int
+    media_path: str
+    time: float
+    end_time: float | None
+    title: str
+    note: str
+
+
+@dataclass(frozen=True, slots=True)
+class DialogueHit:
+    media_id: int
+    title: str
+    kind: str
+    start: float
+    end: float
+    text: str
+    language: str
+    generated: bool = False
 
 
 @dataclass(slots=True)
@@ -229,6 +340,9 @@ class SomniumStore:
             with self.transaction() as tx:
                 for statement in _statements(_SCHEMA):
                     tx.execute(statement)
+                if 0 < version < 4:
+                    tx.execute("INSERT INTO subtitle_ranges SELECT track_id, MIN(rowid), MAX(rowid)"
+                               " FROM cues GROUP BY track_id")
                 tx.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
 
     def asset_dir(self, fingerprint: str) -> Path:
@@ -368,6 +482,16 @@ class SomniumStore:
             tx.executemany("DELETE FROM stages WHERE asset_id = ?", [(a,) for a in assets])
         return count
 
+    def requeue_missing_stage(self, stage: str, version: int, limit: int | None = None) -> int:
+        """Completed items that never ran ``stage`` (added after they were analysed) go back to the queue,
+        at most ``limit`` of them (one at a time keeps backlog work behind anything new)."""
+        with self.transaction() as tx:
+            return tx.execute(
+                "UPDATE items SET state = ?, updated_at = ? WHERE media_id IN (SELECT media_id FROM items WHERE state = ?"
+                " AND asset_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM stages s WHERE s.asset_id = items.asset_id"
+                " AND s.stage = ? AND s.state = 'done' AND s.version = ?) ORDER BY priority DESC, media_id LIMIT ?)",
+                (PARTIAL, time.time(), COMPLETED, stage, version, -1 if limit is None else limit)).rowcount
+
     def counts(self) -> dict[str, int]:
         counts = dict.fromkeys(STATES, 0)
         for row in self.connection().execute("SELECT state, COUNT(*) FROM items GROUP BY state"):
@@ -405,6 +529,91 @@ class SomniumStore:
             tx.execute("UPDATE items SET asset_id = ?, updated_at = ? WHERE media_id = ?", (asset_id, now, media_id))
         return asset_id
 
+    # ------------------------------------------------------------ dialogue
+    def replace_track(self, asset_id: int, kind: str, ref: str, language: str, label: str, cues, version: int) -> int:
+        """Store (or re-store) one subtitle track's cues. Returns the number of cues kept."""
+        cues = list(cues)
+        with self.transaction() as tx:
+            old = tx.execute("SELECT id FROM subtitle_tracks WHERE asset_id = ? AND kind = ? AND ref = ?",
+                             (asset_id, kind, ref)).fetchone()
+            if old is not None:
+                tx.execute("DELETE FROM cues WHERE track_id = ?", (old[0],))
+                tx.execute("DELETE FROM subtitle_tracks WHERE id = ?", (old[0],))
+            track_id = tx.execute(
+                "INSERT INTO subtitle_tracks (asset_id, kind, ref, language, label, cue_count, version, updated_at)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?, ?)", (asset_id, kind, ref, language, label, len(cues), version, time.time()),
+            ).lastrowid
+            tx.executemany("INSERT INTO cues (text, track_id, start, end) VALUES (?, ?, ?, ?)",
+                           ((c.text, track_id, c.start, c.end) for c in cues))
+            if cues:
+                last = tx.execute("SELECT MAX(rowid) FROM cues").fetchone()[0]
+                tx.execute("INSERT INTO subtitle_ranges VALUES (?, ?, ?)", (track_id, last - len(cues) + 1, last))
+        return len(cues)
+
+    def tracks_for(self, asset_id: int) -> list[sqlite3.Row]:
+        return self.connection().execute("SELECT * FROM subtitle_tracks WHERE asset_id = ? ORDER BY id", (asset_id,)).fetchall()
+
+    def excerpts_for(self, media_id: int) -> list[Cue]:
+        """Fetch one track in time order without scanning the whole library's FTS index."""
+        con = self.connection()
+        track = con.execute(
+            "SELECT t.id, r.first_cue, r.last_cue FROM items i JOIN subtitle_tracks t ON t.asset_id = i.asset_id"
+            " JOIN subtitle_ranges r ON t.id = r.track_id WHERE i.media_id = ?"
+            " ORDER BY lower(t.language) IN ('en', 'eng', 'english') DESC, t.cue_count DESC, t.id LIMIT 1",
+            (media_id,),
+        ).fetchone()
+        if track is None:
+            return []
+        return [Cue(row["start"], row["end"], row["text"]) for row in con.execute(
+            "SELECT start, end, text FROM cues WHERE rowid BETWEEN ? AND ? AND track_id = ? ORDER BY start",
+            (track["first_cue"], track["last_cue"], track["id"]),
+        )]
+
+    BROAD = 5000  # more matches than this and ranking them all costs more than it is worth (measured)
+
+    def dialogue_search(self, match: str, limit: int = 50) -> tuple[list[DialogueHit], bool]:
+        """Cues matching an FTS5 expression (see ``dialogue.fts_query``), one per moment.
+
+        Returns ``(hits, broad)``. Up to ``BROAD`` matches are ranked by relevance. A query that matches
+        more than that ("you", "the") is cut off, unranked, and flagged ``broad`` so the interface can ask
+        for more words: bm25 over every match of a common word took ~170 ms on 450k cues, against ~3 ms
+        for a few thousand. The same line in two tracks of one title is shown once."""
+        con = self.connection()
+        matches = con.execute("SELECT COUNT(*) FROM (SELECT 1 FROM cues WHERE cues MATCH ? LIMIT ?)",
+                              (match, self.BROAD + 1)).fetchone()[0]
+        broad = matches > self.BROAD
+        # The FTS query runs first, on its own (joined directly, SQLite may probe the index once per track).
+        rows = con.execute(
+            "WITH m AS MATERIALIZED (SELECT track_id, start, end, text, "
+            + ("0" if broad else "bm25(cues)") + " AS score FROM cues WHERE cues MATCH ?"
+            + ("" if broad else " ORDER BY score") + " LIMIT ?)"
+            " SELECT i.media_id, i.title, i.kind, m.start, m.end, m.text, t.language, t.asset_id, t.kind AS track_kind"
+            " FROM m JOIN subtitle_tracks t ON t.id = m.track_id"
+            " JOIN items i ON i.media_id = (SELECT MIN(media_id) FROM items WHERE asset_id = t.asset_id)"
+            " ORDER BY m.score, i.title, m.start",
+            (match, limit * 4),
+        ).fetchall()
+        seen: set[tuple[int, int]] = set()
+        hits: list[DialogueHit] = []
+        for row in rows:
+            key = (row["asset_id"], round(row["start"]))
+            if key in seen:
+                continue
+            seen.add(key)
+            hits.append(DialogueHit(row["media_id"], row["title"], row["kind"], row["start"], row["end"],
+                                    row["text"], row["language"], row["track_kind"] == "generated"))
+            if len(hits) >= limit:
+                break
+        return hits, broad
+
+    def mark_stage(self, asset_id: int, stage: str, version: int, summary: dict | None = None) -> None:
+        """Record a stage that ran outside the worker (Python-side) as done."""
+        with self.transaction() as tx:
+            tx.execute("INSERT INTO stages (asset_id, stage, state, version, summary, updated_at) VALUES (?, ?, 'done', ?, ?, ?)"
+                       " ON CONFLICT(asset_id, stage) DO UPDATE SET state = 'done', version = excluded.version,"
+                       " cursor = NULL, summary = excluded.summary, updated_at = excluded.updated_at",
+                       (asset_id, stage, version, json.dumps(summary) if summary else None, time.time()))
+
     def asset_probe(self, asset_id: int) -> dict | None:
         row = self.connection().execute("SELECT probe FROM assets WHERE id = ?", (asset_id,)).fetchone()
         return json.loads(row[0]) if row else None
@@ -418,10 +627,24 @@ class SomniumStore:
         rows = self.connection().execute("SELECT stage, state, version FROM stages WHERE asset_id = ?", (asset_id,))
         return {row["stage"]: (row["state"], row["version"]) for row in rows}
 
+    def stage_summary(self, asset_id: int, stage: str) -> dict:
+        row = self.connection().execute(
+            "SELECT summary FROM stages WHERE asset_id = ? AND stage = ? AND state = 'done'", (asset_id, stage),
+        ).fetchone()
+        return json.loads(row[0]) if row and row[0] else {}
+
+    def profiles(self, stage: str, version: int) -> dict[int, dict]:
+        rows = self.connection().execute(
+            "SELECT i.media_id, s.summary FROM stages s JOIN items i ON i.asset_id = s.asset_id"
+            " WHERE s.stage = ? AND s.version = ? AND s.state = 'done' AND i.state != ? AND s.summary IS NOT NULL",
+            (stage, version, STALE),
+        )
+        return {row["media_id"]: json.loads(row["summary"]) for row in rows}
+
     def cursor(self, asset_id: int, stage: str, version: int) -> dict | None:
         """The checkpoint to resume ``stage`` from (only one written by the same algorithm version)."""
         row = self.connection().execute(
-            "SELECT cursor FROM stages WHERE asset_id = ? AND stage = ? AND version = ? AND state = 'running'",
+            "SELECT cursor FROM stages WHERE asset_id = ? AND stage = ? AND version = ? AND state IN ('running', 'queued')",
             (asset_id, stage, version),
         ).fetchone()
         return json.loads(row[0]) if row and row[0] else None
@@ -430,9 +653,59 @@ class SomniumStore:
         self.connection().execute(
             "INSERT INTO stages (asset_id, stage, state, version, cursor, updated_at) VALUES (?, ?, 'running', ?, ?, ?)"
             " ON CONFLICT(asset_id, stage) DO UPDATE SET state = 'running', version = excluded.version,"
-            " cursor = excluded.cursor, updated_at = excluded.updated_at",
+            " cursor = excluded.cursor, updated_at = excluded.updated_at WHERE stages.state != 'cancelled'",
             (asset_id, stage, version, json.dumps(cursor, separators=(",", ":")), time.time()),
         )
+
+    def queue_transcription(self, media_id: int, version: int) -> bool:
+        with self.transaction() as tx:
+            item = tx.execute("SELECT asset_id FROM items WHERE media_id = ? AND state != ?", (media_id, STALE)).fetchone()
+            if item is None or item[0] is None:
+                return False
+            tx.execute(
+                "INSERT INTO stages (asset_id, stage, state, version, updated_at)"
+                " VALUES (?, 'transcription', 'queued', ?, ?) ON CONFLICT(asset_id, stage) DO UPDATE SET"
+                " state = 'queued', version = excluded.version, updated_at = excluded.updated_at"
+                " WHERE stages.state IN ('cancelled', 'failed')", (item[0], version, time.time()),
+            )
+            tx.execute("UPDATE items SET state = ?, retry_after = 0 WHERE media_id = ? AND state IN (?, ?)",
+                       (PARTIAL, media_id, COMPLETED, FAILED))
+        return True
+
+    def queued_transcription(self) -> Item | None:
+        row = self.connection().execute(
+            "SELECT i.* FROM items i JOIN stages s ON s.asset_id = i.asset_id"
+            " WHERE s.stage = 'transcription' AND s.state IN ('queued', 'running') AND i.state != ?"
+            " ORDER BY s.updated_at, i.media_id LIMIT 1", (STALE,),
+        ).fetchone()
+        return _item(row) if row else None
+
+    def cancel_transcription(self, asset_id: int) -> None:
+        self.connection().execute(
+            "UPDATE stages SET state = 'cancelled' WHERE asset_id = ? AND stage = 'transcription'"
+            " AND state IN ('queued', 'running')", (asset_id,),
+        )
+
+    def transcription_status(self, media_id: int) -> tuple[str, dict]:
+        row = self.connection().execute(
+            "SELECT s.state, s.summary FROM items i JOIN stages s ON s.asset_id = i.asset_id"
+            " WHERE i.media_id = ? AND s.stage = 'transcription'", (media_id,),
+        ).fetchone()
+        return (row["state"], json.loads(row["summary"] or "{}")) if row else ("", {})
+
+    def fail_transcription(self, asset_id: int, error: str) -> None:
+        self.connection().execute(
+            "UPDATE stages SET state = 'failed', summary = ?, updated_at = ?"
+            " WHERE asset_id = ? AND stage = 'transcription'",
+            (json.dumps({"error": error}), time.time(), asset_id),
+        )
+
+    def generated_subtitles(self, media_id: int) -> sqlite3.Row | None:
+        return self.connection().execute(
+            "SELECT t.ref, t.language, t.label FROM items i JOIN subtitle_tracks t ON i.asset_id = t.asset_id"
+            " WHERE i.media_id = ? AND i.state != ? AND t.kind = 'generated' AND t.cue_count > 0 LIMIT 1",
+            (media_id, STALE),
+        ).fetchone()
 
     def record_frames(self, asset_id: int, version: int, result: dict) -> int:
         """Replace an asset's frames with a finished ``frames`` stage result, atomically."""
@@ -457,6 +730,117 @@ class SomniumStore:
                        " updated_at = excluded.updated_at", (asset_id, version, json.dumps(summary), now))
         return len(frames)
 
+    def record_shots(self, asset_id: int, version: int, result: dict) -> int:
+        """Replace an asset's shots with a finished ``shots`` stage result, atomically."""
+        rows = []
+        for index, shot in enumerate(result.get("shots", [])):
+            try:
+                signature = bytes.fromhex(shot["g"])
+            except (KeyError, ValueError):
+                signature = b""
+            rows.append((asset_id, index, float(shot["s"]), float(shot["e"]), shot.get("k", "cut"), signature))
+        summary = {"shots": len(rows), "samples": result.get("samples"), "fps": result.get("fps"),
+                   "empty_segments": result.get("empty_segments", 0), "visual_change": result.get("visual_change")}
+        with self.transaction() as tx:
+            tx.execute("DELETE FROM shots WHERE asset_id = ?", (asset_id,))
+            tx.executemany("INSERT INTO shots (asset_id, idx, start, end, kind, sig) VALUES (?, ?, ?, ?, ?, ?)", rows)
+            tx.execute("INSERT INTO stages (asset_id, stage, state, version, summary, updated_at)"
+                       " VALUES (?, 'shots', 'done', ?, ?, ?) ON CONFLICT(asset_id, stage) DO UPDATE SET"
+                       " state = 'done', version = excluded.version, cursor = NULL, summary = excluded.summary,"
+                       " updated_at = excluded.updated_at", (asset_id, version, json.dumps(summary), time.time()))
+        return len(rows)
+
+    def shots_for(self, media_id: int) -> list[Shot]:
+        rows = self.connection().execute(
+            "SELECT s.* FROM shots s JOIN items i ON i.asset_id = s.asset_id WHERE i.media_id = ? ORDER BY s.idx",
+            (media_id,))
+        return [Shot(r["idx"], r["start"], r["end"], r["kind"], bytes(r["sig"])) for r in rows]
+
+    def record_timeline(self, asset_id: int, version: int, result: dict) -> int:
+        samples = result.get("samples", [])
+        summary = {"samples": len(samples), "interval": result["interval"]}
+        with self.transaction() as tx:
+            tx.execute("DELETE FROM timeline_frames WHERE asset_id = ?", (asset_id,))
+            tx.executemany("INSERT INTO timeline_frames VALUES (?, ?, ?, ?)",
+                           [(asset_id, f["t"], f["path"], f["q"]) for f in samples])
+            tx.execute("INSERT INTO stages (asset_id, stage, state, version, summary, updated_at)"
+                       " VALUES (?, 'timeline', 'done', ?, ?, ?) ON CONFLICT(asset_id, stage) DO UPDATE SET"
+                       " state = 'done', version = excluded.version, cursor = NULL, summary = excluded.summary,"
+                       " updated_at = excluded.updated_at", (asset_id, version, json.dumps(summary), time.time()))
+        return len(samples)
+
+    def timeline_for(self, media_id: int) -> list[TimelineFrame]:
+        rows = self.connection().execute(
+            "SELECT f.time, f.path, f.appeal FROM timeline_frames f JOIN items i ON i.asset_id = f.asset_id"
+            " WHERE i.media_id = ? ORDER BY f.time", (media_id,),
+        )
+        return [TimelineFrame(row["time"], row["path"], row["appeal"]) for row in rows]
+
+    def record_embeddings(self, asset_id: int, version: int, vectors: list[tuple[float, str, bytes]],
+                          centre: list[float] | None = None) -> None:
+        with self.transaction() as tx:
+            tx.execute("DELETE FROM scene_embeddings WHERE asset_id = ?", (asset_id,))
+            tx.executemany("INSERT INTO scene_embeddings VALUES (?, ?, ?, ?, ?)",
+                           [(asset_id, version, time, path, data) for time, path, data in vectors])
+            tx.execute("INSERT INTO stages (asset_id, stage, state, version, summary, updated_at)"
+                       " VALUES (?, 'vision', 'done', ?, ?, ?) ON CONFLICT(asset_id, stage) DO UPDATE SET"
+                       " state = 'done', version = excluded.version, cursor = NULL, summary = excluded.summary,"
+                       " updated_at = excluded.updated_at",
+                       (asset_id, version, json.dumps({"frames": len(vectors), "centroid": centre}), time.time()))
+
+    def embeddings(self, version: int) -> sqlite3.Cursor:
+        return self.connection().execute(
+            "SELECT i.media_id, f.time, f.path, f.vector FROM scene_embeddings f"
+            " JOIN items i ON i.media_id = (SELECT MIN(media_id) FROM items"
+            " WHERE asset_id = f.asset_id AND state != ?) WHERE f.version = ?",
+            (STALE, version),
+        )
+
+    def save_moment(self, media_id: int, media_path: str, when: float, end: float | None, title: str, note: str) -> int:
+        with self.transaction() as tx:
+            return tx.execute(
+                "INSERT INTO favourite_moments (media_id, media_path, time, end_time, title, note, saved_at)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?)", (media_id, media_path, when, end, title, note, time.time()),
+            ).lastrowid
+
+    def favourite_moments(self) -> list[FavouriteMoment]:
+        return [FavouriteMoment(*row) for row in self.connection().execute(
+            "SELECT id, media_id, media_path, time, end_time, title, note FROM favourite_moments ORDER BY saved_at DESC",
+        )]
+
+    def remove_moment(self, moment_id: int) -> None:
+        self.connection().execute("DELETE FROM favourite_moments WHERE id = ?", (moment_id,))
+
+    def set_feedback(self, media_id: int, vote: int) -> None:
+        if vote in (-1, 1):
+            self.connection().execute("INSERT INTO curator_feedback VALUES (?, ?)"
+                                      " ON CONFLICT(media_id) DO UPDATE SET vote = excluded.vote", (media_id, vote))
+        else:
+            self.connection().execute("DELETE FROM curator_feedback WHERE media_id = ?", (media_id,))
+
+    def curator_feedback(self) -> dict[int, int]:
+        return dict(self.connection().execute("SELECT media_id, vote FROM curator_feedback"))
+
+    def save_session(self, media_id: int, started: float, seconds: float) -> None:
+        self.connection().execute("INSERT INTO curator_sessions (media_id, started, seconds) VALUES (?, ?, ?)",
+                                  (media_id, started, seconds))
+
+    def curator_sessions(self, cutoff: float) -> dict[int, list[tuple[float, float]]]:
+        from collections import defaultdict
+
+        sessions = defaultdict(list)
+        for media_id, started, seconds in self.connection().execute(
+            "SELECT media_id, started, seconds FROM curator_sessions WHERE started >= ? ORDER BY started DESC LIMIT 3000",
+            (cutoff,),
+        ):
+            sessions[media_id].append((started, seconds))
+        return sessions
+
+    def clear_preferences(self) -> None:
+        with self.transaction() as tx:
+            tx.execute("DELETE FROM curator_sessions")
+            tx.execute("DELETE FROM curator_feedback")
+
     # ------------------------------------------------------------ reading, for the UI
 
     _FRAME_SELECT = (
@@ -471,36 +855,69 @@ class SomniumStore:
     def best_frames(self, limit: int = 40) -> list[Frame]:
         """Every analysed item's frames, most appealing first (one entry per Library item and frame)."""
         rows = self.connection().execute(
-            f"{self._FRAME_SELECT} WHERE i.state = ? ORDER BY f.appeal DESC LIMIT ?", (COMPLETED, limit),
+            f"{self._FRAME_SELECT} WHERE i.state != ? ORDER BY f.appeal DESC LIMIT ?", (STALE, limit),
         )
         return [_frame(row) for row in rows]
 
     def studied(self, limit: int = 60) -> list[StudiedTitle]:
-        """Items whose analysis is complete and produced frames, most recently finished first."""
+        """Items with representative frames, even while later stages run."""
         rows = self.connection().execute(
-            "SELECT i.media_id, i.title, i.kind, i.completed_at, a.duration, COUNT(f.id) AS n FROM items i"
+            "SELECT i.media_id, i.title, i.kind, s.updated_at, a.duration, COUNT(f.id) AS n FROM items i"
             " JOIN assets a ON a.id = i.asset_id JOIN frames f ON f.asset_id = i.asset_id"
-            " WHERE i.state = ? GROUP BY i.media_id ORDER BY i.completed_at DESC LIMIT ?",
-            (COMPLETED, limit),
+            " JOIN stages s ON s.asset_id = a.id AND s.stage = 'frames' AND s.state = 'done'"
+            " WHERE i.state != ? GROUP BY i.media_id ORDER BY s.updated_at DESC LIMIT ?",
+            (STALE, limit),
         )
-        return [StudiedTitle(r["media_id"], r["title"], r["kind"], r["n"], r["completed_at"] or 0.0, r["duration"])
+        return [StudiedTitle(r["media_id"], r["title"], r["kind"], r["n"], r["updated_at"], r["duration"])
                 for r in rows]
 
-    def cache_bytes(self) -> int:
-        """Disk used by regenerable frames."""
+    def cache_bytes(self, directory: Path | None = None) -> int:
+        """Disk used by regenerable visual and subtitle files."""
         total = 0
-        if self.frames_dir.is_dir():
-            for path in self.frames_dir.rglob("*.jpg"):
+        folder = self.frames_dir if directory is None else directory
+        if folder.is_dir():
+            for path in folder.rglob("*"):
+                if path.suffix not in (".jpg", ".srt", ".mp4"):
+                    continue
                 try:
                     total += path.stat().st_size
                 except OSError:
                     pass
         return total
 
+    def evict_orphaned_cache(self, need: int) -> int:
+        """Reclaim regenerable files for content no longer registered in the Library."""
+        rows = self.connection().execute(
+            "SELECT a.id, a.fingerprint FROM assets a WHERE NOT EXISTS"
+            " (SELECT 1 FROM items i WHERE i.asset_id = a.id) ORDER BY a.updated_at",
+        ).fetchall()
+        freed = 0
+        root = self.frames_dir.resolve()
+        for asset_id, fingerprint in rows:
+            if freed >= need:
+                break
+            path = self.asset_dir(fingerprint)
+            if path.resolve() == root or not path.resolve().is_relative_to(root):
+                continue
+            size = self.cache_bytes(path)
+            if path.is_dir():
+                try:
+                    shutil.rmtree(path)
+                except OSError:
+                    continue
+            with self.transaction() as tx:
+                tx.execute("DELETE FROM cues WHERE track_id IN (SELECT id FROM subtitle_tracks WHERE asset_id = ?)", (asset_id,))
+                tx.execute("DELETE FROM assets WHERE id = ?", (asset_id,))
+            freed += size
+        return freed
+
     def clear_cache(self) -> None:
         """Forget every analysis result and its files; the queue starts over. (Nothing user-made lives here.)"""
         with self.transaction() as tx:
             tx.execute("DELETE FROM frames")
+            tx.execute("DELETE FROM shots")
+            tx.execute("DELETE FROM timeline_frames")
+            tx.execute("DELETE FROM cues")  # a virtual table: the tracks' CASCADE does not reach it
             tx.execute("DELETE FROM stages")
             tx.execute("UPDATE items SET asset_id = NULL, state = ?, attempts = 0, error_code = NULL, error = NULL,"
                        " retry_after = 0, completed_at = NULL", (PENDING,))

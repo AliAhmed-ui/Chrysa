@@ -10,68 +10,36 @@ KEYS = {"key", "display_name", "bg_base", "bg_surface", "border", "accent", "acc
 
 
 class Palettes(unittest.TestCase):
-    def test_six_complete_themes_in_cycle_order(self):
-        self.assertEqual(list(THEMES), ORDER)
-        for key, palette in THEMES.items():
-            self.assertEqual(set(palette), KEYS)
-            self.assertEqual(palette["key"], key)
-
-    def test_default_exists(self):
-        self.assertIn(DEFAULT_THEME, THEMES)
+    def test_signature_is_the_only_active_palette(self):
+        self.assertEqual(list(THEMES), ["signature"])
+        self.assertEqual(DEFAULT_THEME, "signature")
+        self.assertEqual(set(THEMES[DEFAULT_THEME]), KEYS)
 
 
 class Manager(unittest.TestCase):
-    def test_cycle_order_wraps_and_notifies(self):
-        manager = ThemeManager()
-        manager.set_theme("apple_dark")
-        got = []
-        manager.subscribe(got.append)
-        for expected in ORDER[1:] + ORDER[:1]:
-            palette = manager.cycle_theme()
-            self.assertEqual(palette["key"], expected)
-        self.assertEqual([p["key"] for p in got], ORDER[1:] + ORDER[:1])
+    def test_migrates_each_saved_theme_once(self):
+        for previous in [*ORDER, "unknown"]:
+            with self.subTest(previous=previous):
+                store = {"ui.theme": previous, "volume": "42"}
+                writes = []
+                manager = ThemeManager()
+                for _ in range(2):
+                    manager.bind_storage(
+                        lambda: store["ui.theme"],
+                        lambda key: (writes.append(key), store.update({"ui.theme": key})),
+                    )
+                self.assertEqual(writes, ["signature"])
+                self.assertEqual(manager.current_theme_key, "signature")
+                self.assertEqual(store["volume"], "42")
 
-    def test_persistence_round_trip(self):
-        store: dict[str, str] = {}
-        manager = ThemeManager(load=lambda: store.get("ui.theme"), save=lambda k: store.update({"ui.theme": k}))
-        self.assertEqual(manager.current_theme_key, DEFAULT_THEME)
-        manager.cycle_theme()
-        self.assertEqual(store["ui.theme"], manager.current_theme_key)
-        again = ThemeManager(load=lambda: store.get("ui.theme"))
-        self.assertEqual(again.current_theme_key, manager.current_theme_key)
-
-    def test_invalid_theme_and_invalid_saved_value_are_ignored(self):
-        manager = ThemeManager(load=lambda: "nope")
-        self.assertEqual(manager.current_theme_key, DEFAULT_THEME)
-        with self.assertLogs("chrysa.ui_apple.theme_manager", level="WARNING"):
-            manager.set_theme("also-nope")
-        self.assertEqual(manager.current_theme_key, DEFAULT_THEME)
-
-    def test_unsubscribe_and_failing_listener(self):
-        manager = ThemeManager()
-        calls = []
-
-        def boom(_palette):
-            raise RuntimeError("bad listener")
-
-        manager.subscribe(boom)
-        manager.subscribe(calls.append)
-        with self.assertLogs("chrysa.ui_apple.theme_manager", level="ERROR"):
-            manager.cycle_theme()
-        self.assertEqual(len(calls), 1)  # one bad listener does not starve the others
-        manager.unsubscribe(calls.append)
-        manager.unsubscribe(boom)
-        manager.cycle_theme()
-        self.assertEqual(len(calls), 1)
-
-    def test_failing_save_keeps_the_theme(self):
+    def test_migration_write_failure_keeps_signature(self):
         def fail(_key):
             raise OSError("disk full")
 
-        manager = ThemeManager(save=fail)
+        manager = ThemeManager()
         with self.assertLogs("chrysa.ui_apple.theme_manager", level="ERROR"):
-            manager.cycle_theme()
-        self.assertNotEqual(manager.current_theme_key, DEFAULT_THEME)
+            manager.bind_storage(lambda: "apple_light", fail)
+        self.assertEqual(manager.current_theme_key, "signature")
 
 
 class Readability(unittest.TestCase):
@@ -84,8 +52,8 @@ class Readability(unittest.TestCase):
             for fg, bg, minimum in (
                 (theme.TEXT, theme.BG, 7.0),
                 (theme.TEXT, theme.SURFACE, 7.0),
-                (theme.TEXT_MUTED, theme.BG, 3.0),
-                (theme.TEXT_MUTED, theme.SURFACE, 2.5),
+                (theme.TEXT_MUTED, theme.BG, 4.5),
+                (theme.TEXT_MUTED, theme.SURFACE, 4.5),
                 (theme.ON_ACCENT, theme.ACCENT, 4.0),
                 (theme.ACCENT, theme.BG, 3.0),
             ):

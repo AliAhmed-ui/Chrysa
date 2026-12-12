@@ -870,6 +870,32 @@ class Library:
              details.image_path, details.backdrop_path, details.fetched_at or time.time()),
         )
 
+    def set_show_poster(self, show_id: int, path: str) -> None:
+        """Store a poster and nothing else. A new row is dated 0 so *Fetch Details* still looks the show up."""
+        self.db.connection().execute(
+            "INSERT INTO show_details (show_id, poster_path, fetched_at) VALUES (?, ?, 0) "
+            "ON CONFLICT(show_id) DO UPDATE SET poster_path = excluded.poster_path",
+            (show_id, path),
+        )
+
+    def set_media_poster(self, media_id: int, path: str) -> None:
+        """Store a movie's poster and nothing else (see :meth:`set_show_poster`)."""
+        self.db.connection().execute(
+            "INSERT INTO media_details (media_id, image_path, fetched_at) VALUES (?, ?, 0) "
+            "ON CONFLICT(media_id) DO UPDATE SET image_path = excluded.image_path",
+            (media_id, path),
+        )
+
+    def media_under(self, paths: Iterable[str]) -> list[Media]:
+        """Library items at, or inside, any of *paths* (files or folders a download created)."""
+        found: dict[int, Media] = {}
+        for path in paths:
+            folder = os.path.join(os.path.normpath(path), "")
+            pattern = folder.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
+            for media in self._media("WHERE m.path = ? OR m.path LIKE ? ESCAPE '\\'", (os.path.normpath(path), pattern)):
+                found[media.id] = media
+        return list(found.values())
+
     def shows_missing_details(self) -> list[Show]:
         """Shows never looked up, or whose episodes were never looked up (retrying empty answers after a month)."""
         stale = time.time() - DETAILS_RETRY_SECONDS

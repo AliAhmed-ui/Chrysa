@@ -1,7 +1,4 @@
-"""Design tokens (colour, type, spacing, motion) and the application style sheet for the Apple-style design.
-
-The active palette comes from themes.py. Everything else a widget needs to look consistent lives
-here: the type ramp, radii, spacing scale, motion durations and the reduced-motion switch."""
+"""Shared Signature material, typography, geometry and Qt styling."""
 
 from __future__ import annotations
 
@@ -15,20 +12,21 @@ from PyQt6.QtGui import QColor, QFont, QFontDatabase, QIcon, QPainter, QPalette,
 from PyQt6.QtWidgets import QAbstractButton, QApplication
 
 from .theme_manager import ThemeManager
-from .themes import Palette
+from .themes import GRAPHITE, GRAPHITE_RAISED, GRAPHITE_SEAM, SCREEN_BLACK, SILVER, SILVER_DIM, Palette
 
-SIDE_MARGIN = 32  # left/right page gutter
-SIDEBAR_WIDTH = 232
+SIDE_MARGIN = 40  # detail page gutter
+EDITORIAL_GUTTER = 64
+SIDEBAR_WIDTH = 204
 
 # ---- spacing (4-point grid) and shape ----
 SPACE = {"xs": 4, "s": 8, "m": 12, "l": 16, "xl": 24, "xxl": 32}
-RADIUS_S, RADIUS_M, RADIUS_L = 6, 10, 14  # controls, cards, large surfaces
+RADIUS_S, RADIUS_M, RADIUS_L = 5, 8, 12  # controls, cards, large surfaces
 
 # ---- type ramp: role -> (pixel size, weight, tracking in % of the size) ----
 # Large text is tightened, small text opened up slightly, as the system font does.
 TYPE: dict[str, tuple[int, QFont.Weight, float]] = {
-    "largeTitle": (30, QFont.Weight.Bold, -1.4),
-    "title": (22, QFont.Weight.Bold, -1.0),
+    "largeTitle": (44, QFont.Weight.Medium, -1.0),
+    "title": (32, QFont.Weight.Medium, -0.5),
     "headline": (17, QFont.Weight.DemiBold, -0.4),
     "body": (14, QFont.Weight.Normal, 0.0),
     "bodyEmphasis": (14, QFont.Weight.DemiBold, 0.0),
@@ -38,13 +36,16 @@ TYPE: dict[str, tuple[int, QFont.Weight, float]] = {
 }
 
 # ---- motion (milliseconds); every duration goes through ms() so reduced motion can shorten it ----
-MOTION = {"instant": 90, "quick": 160, "standard": 240, "slow": 360}
+MOTION = {"instant": 100, "quick": 150, "standard": 220, "slow": 340, "cinematic": 440}
 
 _FONT_CANDIDATES = (
-    "SF Pro Text", "SF Pro Display", "Inter", "Segoe UI Variable", "Segoe UI",
+    "Inter", "Segoe UI Variable", "Segoe UI",
     "Ubuntu Sans", "Ubuntu", "Cantarell", "Noto Sans", "DejaVu Sans",
 )
 
+DISPLAY_FAMILY = "Cormorant Garamond"
+FONT_DIR = Path(__file__).resolve().parents[2] / "assets" / "fonts"
+_fonts_loaded = False
 _reduce_motion: bool | None = None
 
 
@@ -148,7 +149,6 @@ def _install(palette: Palette) -> None:
 
     SCHEME = palette["scheme"]
     FLAT = palette["flat"]
-    dark = SCHEME == "dark"
     BG = palette["bg_base"]
     SURFACE = palette["bg_surface"]
     BORDER = palette["border"]
@@ -156,44 +156,35 @@ def _install(palette: Palette) -> None:
     TEXT_MUTED = palette["text_muted"]
     ACCENT = palette["accent"]
     ACCENT_ALT = palette["accent_alt"]
-    # Flat themes get a sidebar a step below the page (the macOS source-list look);
-    # the legacy themes keep the sidebar the same colour as their surface.
-    SIDEBAR = (mix(BG, "#000000", 0.24 if dark else 0.0) if dark else mix(BG, "#000000", 0.035)) if FLAT else SURFACE
-
-    SURFACE_RAISED = mix(SURFACE, TEXT, 0.05)
-    SURFACE_HOVER = mix(SURFACE, TEXT, 0.10)
-    TEXT_SOFT = mix(TEXT, TEXT_MUTED, 0.18)
-    TEXT_DIM = mix(TEXT, TEXT_MUTED, 0.55)
-    ACCENT_HOVER = mix(ACCENT, "#ffffff" if dark else "#000000", 0.14)
-    ACCENT_PRESSED = mix(ACCENT, "#000000", 0.2)
-    # Whichever of the page background or white reads better on a solid accent fill.
-    ON_ACCENT = BG if contrast_ratio(BG, ACCENT) >= contrast_ratio("#ffffff", ACCENT) else "#ffffff"
-    if FLAT:
-        ON_ACCENT = "#ffffff" if contrast_ratio("#ffffff", ACCENT) >= 3.0 else BG
+    SIDEBAR = mix(BG, SURFACE, 0.52)
+    SURFACE_RAISED = mix(SURFACE, TEXT, 0.06)
+    SURFACE_HOVER = mix(SURFACE, TEXT, 0.11)
+    TEXT_SOFT = mix(TEXT, TEXT_MUTED, 0.20)
+    TEXT_DIM = mix(TEXT, TEXT_MUTED, 0.66)
+    ACCENT_HOVER = mix(ACCENT, TEXT, 0.28)
+    ACCENT_PRESSED = mix(ACCENT, BG, 0.16)
+    ON_ACCENT = BG
     ACCENT_SOFT = rgba(ACCENT, 0.18)
     ALT_SOFT = rgba(ACCENT_ALT, 0.12)
     ALT_RIM = rgba(ACCENT_ALT, 0.45)
     ICON_IDLE = TEXT_DIM
-    ICON_DISABLED = mix(TEXT_MUTED, BG, 0.5)
+    ICON_DISABLED = mix(TEXT_MUTED, BG, 0.32)
 
     HOVER = rgba(TEXT, 0.06)
     PRESSED = rgba(TEXT, 0.11)
     SELECTED = rgba(TEXT, 0.10)
     FOCUS_RING = rgba(ACCENT, 0.85)
-    SEPARATOR = rgba(TEXT, 0.10)
+    SEPARATOR = BORDER
     SCRIM = "rgba(0, 0, 0, 0.45)"
-    SUCCESS = "#30d158" if dark else "#248a3d"
-    WARNING = "#ff9f0a" if dark else "#b25000"
-    ERROR = "#ff453a" if dark else "#d70015"
-    MODE_BAR = "#000000" if dark and FLAT else BG  # the strip across the top holding the mode control
-    CARD_BORDER = "rgba(255, 255, 255, 0.07)" if dark else "rgba(0, 0, 0, 0.08)"
+    SUCCESS = "#A6C3AE"
+    WARNING = "#DEB886"
+    ERROR = "#E5A29A"
+    MODE_BAR = SIDEBAR
+    CARD_BORDER = BORDER
 
 
-# The one ThemeManager the app uses. Its first listener updates the module colours
-# above, so later listeners (the UI) always see them already switched.
-SETTING_KEY = "ui.theme"  # where the choice is stored in the library's settings table
+SETTING_KEY = "ui.theme"
 manager = ThemeManager()
-manager.subscribe(_install)
 _install(manager.get_current_theme())
 
 
@@ -204,7 +195,33 @@ def style_sheet() -> str:
 * {{ outline: none; }}
 QWidget {{ color: {TEXT}; }}
 QMainWindow, QDialog, #browser {{ background: {BG}; }}
-#modeBar {{ background: {MODE_BAR}; }}
+#modeBar {{ background: {BG}; border-bottom: 1px solid {SEPARATOR}; }}
+#activityDrawer {{ background: {SURFACE}; border: 1px solid {SEPARATOR}; }}
+#heroDetails {{
+    color: {TEXT_SOFT}; background: transparent; border: 1px solid transparent;
+    padding: 7px 12px; border-radius: 0;
+}}
+#heroDetails:hover {{ color: {TEXT}; background: {HOVER}; }}
+#heroDetails:focus {{ border: 1px solid {FOCUS_RING}; }}
+#quietRule {{ background: {SEPARATOR}; }}
+#veilNotice {{ background: transparent; }}
+#veilResults, #veilSelection > QWidget > QWidget {{ background: {BG}; border: none; }}
+#disclosureButton {{ background: transparent; color: {TEXT_DIM}; border: 1px solid {SEPARATOR}; }}
+#disclosureButton:hover {{ background: {HOVER}; color: {TEXT}; }}
+QDialog[atelier="true"], QDialog[atelier="true"] QScrollArea > QWidget > QWidget {{ background: {GRAPHITE}; }}
+#settingsTabs::pane {{ border: none; border-top: 1px solid {GRAPHITE_SEAM}; }}
+#settingsTabs QTabBar::tab {{ color: {SILVER_DIM}; padding: 9px 16px; border-bottom: 2px solid transparent; }}
+#settingsTabs QTabBar::tab:selected {{ color: {TEXT}; border-bottom: 2px solid {SILVER}; }}
+#settingsTabs QTabBar::tab:hover {{ background: {GRAPHITE_RAISED}; color: {TEXT}; }}
+#settingsTabs QTabBar::tab:focus {{ border-bottom-color: {ACCENT}; }}
+QLineEdit, QSpinBox, QDoubleSpinBox, QPlainTextEdit, QTextEdit {{
+    background: {SURFACE}; color: {TEXT}; border: 1px solid {SEPARATOR}; border-radius: {RADIUS_S}px;
+    padding: 6px 9px; selection-background-color: {ACCENT}; selection-color: {ON_ACCENT};
+}}
+QLineEdit:focus, QSpinBox:focus, QDoubleSpinBox:focus, QPlainTextEdit:focus, QTextEdit:focus {{
+    border-color: {FOCUS_RING};
+}}
+QCheckBox:focus {{ color: {ACCENT}; }}
 QToolTip {{
     background: {SURFACE_RAISED}; color: {TEXT_SOFT}; border: 1px solid {SEPARATOR};
     border-radius: {RADIUS_S}px; padding: 5px 8px; font-size: {px['footnote']}px;
@@ -222,19 +239,6 @@ QScrollBar::add-line, QScrollBar::sub-line, QScrollBar::add-page, QScrollBar::su
     background: none; border: none; width: 0; height: 0;
 }}
 
-/* ---- sidebar: a source list, separated by a hairline ---- */
-#sidebar {{ background: {SIDEBAR}; border-right: 1px solid {SEPARATOR}; }}
-#brand {{ color: {TEXT}; font-size: {px['headline']}px; font-weight: 600; }}
-#navButton {{
-    background: transparent; border: none; border-radius: {RADIUS_S + 1}px; color: {TEXT};
-    font-size: {px['body']}px; font-weight: 500; padding: 6px 10px; text-align: left;
-}}
-#navButton:hover {{ background: {HOVER}; }}
-#navButton:pressed {{ background: {PRESSED}; }}
-#navButton:checked {{ background: {SELECTED}; color: {TEXT}; font-weight: 600; }}
-#navButton:focus {{ border: 2px solid {FOCUS_RING}; padding: 4px 8px; }}
-#navCount {{ background: transparent; color: {TEXT_MUTED}; font-size: {px['footnote']}px; font-weight: 500; padding: 0 2px; }}
-#groupLabel {{ color: {TEXT_MUTED}; font-size: {px['caption']}px; font-weight: 600; padding-left: 10px; }}
 #searchBox {{
     background: {rgba(TEXT, 0.07)}; border: 1px solid transparent; border-radius: {RADIUS_S + 1}px;
     padding: 6px 10px 6px 4px; font-size: {px['callout']}px; color: {TEXT};
@@ -243,24 +247,15 @@ QScrollBar::add-line, QScrollBar::sub-line, QScrollBar::add-page, QScrollBar::su
 #searchBox:hover {{ background: {rgba(TEXT, 0.10)}; }}
 #searchBox:focus {{ background: {rgba(TEXT, 0.07)}; border: 2px solid {FOCUS_RING}; padding: 5px 9px 5px 3px; }}
 #statusLabel {{ color: {TEXT_MUTED}; font-size: {px['footnote']}px; }}
-QPushButton#sidebarAction {{
-    background: transparent; border: none; border-radius: {RADIUS_S + 1}px; color: {TEXT_SOFT};
-    font-size: {px['callout']}px; font-weight: 500; padding: 6px 10px; text-align: left;
-}}
-QPushButton#sidebarAction:hover {{ background: {HOVER}; color: {TEXT}; }}
-QPushButton#sidebarAction:pressed {{ background: {PRESSED}; }}
-QPushButton#sidebarAction:focus {{ border: 2px solid {FOCUS_RING}; padding: 4px 8px; }}
-QPushButton#sidebarAction:disabled {{ color: {TEXT_MUTED}; background: transparent; }}
-#onlineNotice {{ color: {ERROR}; font-size: {px['caption']}px; }}
 #folderPath {{ color: {TEXT_MUTED}; font-size: {px['footnote']}px; }}
 #activityLog {{
-    background: {rgba(TEXT, 0.05)}; border: none; border-radius: {RADIUS_S + 2}px;
+    background: {rgba(TEXT, 0.05)}; border: none; border-radius: {RADIUS_S}px;
     font-family: monospace; font-size: {px['caption']}px; color: {TEXT_MUTED}; padding: 6px;
 }}
 
 /* ---- buttons: secondary by default, one filled primary ---- */
 QPushButton {{
-    background: {SURFACE_HOVER if not FLAT else rgba(TEXT, 0.09)}; border: 1px solid transparent; border-radius: {RADIUS_S + 1}px;
+    background: {SURFACE}; border: 1px solid {SEPARATOR}; border-radius: {RADIUS_S + 1}px;
     padding: 6px 16px; font-size: {px['body']}px; font-weight: 500; color: {TEXT};
 }}
 QPushButton:hover {{ background: {rgba(TEXT, 0.14)}; }}
@@ -268,7 +263,7 @@ QPushButton:pressed {{ background: {rgba(TEXT, 0.20)}; }}
 QPushButton:focus {{ border: 2px solid {FOCUS_RING}; padding: 5px 15px; }}
 QPushButton:disabled {{ color: {TEXT_MUTED}; background: {rgba(TEXT, 0.04)}; }}
 QPushButton#primary {{
-    background: {ACCENT}; color: {ON_ACCENT}; border: 1px solid transparent; border-radius: {RADIUS_S + 2}px;
+    background: {ACCENT}; color: {ON_ACCENT}; border: 1px solid transparent; border-radius: {RADIUS_S}px;
     font-weight: 600; padding: 7px 20px;
 }}
 QPushButton#primary:hover {{ background: {ACCENT_HOVER}; }}
@@ -304,12 +299,12 @@ QToolButton#backRound {{
 QToolButton#backRound:hover {{ background: {rgba('#000000', 0.58)}; }}
 
 /* ---- headings ---- */
-#rowTitle {{ color: {TEXT}; font-size: {px['headline'] + 2}px; font-weight: 600; }}
-#pageTitle {{ color: {TEXT}; font-size: {px['largeTitle']}px; font-weight: 700; }}
+#rowTitle {{ color: {TEXT}; font-family: "{DISPLAY_FAMILY}"; font-size: {px['title']}px; font-weight: 500; }}
+#pageTitle {{ color: {TEXT}; font-family: "{DISPLAY_FAMILY}"; font-size: {px['largeTitle']}px; font-weight: 500; }}
 #plot {{ color: {TEXT_SOFT}; font-size: {px['body']}px; }}
-#sectionTitle {{ color: {TEXT}; font-size: {px['title']}px; font-weight: 700; }}
+#sectionTitle {{ color: {TEXT}; font-family: "{DISPLAY_FAMILY}"; font-size: {px['title']}px; font-weight: 500; }}
 #hint {{ color: {TEXT_MUTED}; font-size: {px['body']}px; }}
-#emptyTitle {{ color: {TEXT_SOFT}; font-size: {px['title']}px; font-weight: 600; }}
+#emptyTitle {{ color: {TEXT_SOFT}; font-family: "{DISPLAY_FAMILY}"; font-size: {px['title']}px; font-weight: 500; }}
 
 /* ---- pop-ups: season selector and menus ---- */
 QComboBox {{
@@ -355,9 +350,9 @@ QLabel#downloadSpeed {{ font-size: {px['footnote']}px; font-weight: 600; color: 
 QProgressBar#downloadBar {{
     background: {rgba(TEXT, 0.10)}; border: none; border-radius: 4px;
     color: {TEXT_SOFT}; font-size: {px['caption']}px; font-weight: 600; text-align: center;
-    max-height: 8px; min-height: 8px;
+    max-height: 3px; min-height: 3px;
 }}
-QProgressBar#downloadBar::chunk {{ background: {ACCENT}; border-radius: 4px; }}
+QProgressBar#downloadBar::chunk {{ background: {ACCENT}; border-radius: 1px; }}
 QTextBrowser#resultDetail {{
     background: {SURFACE}; border: 1px solid {SEPARATOR}; border-radius: {RADIUS_M}px; color: {TEXT};
     font-size: {px['footnote']}px; padding: 8px;
@@ -367,18 +362,21 @@ QPushButton#sourcesButton:hover {{ text-decoration: underline; }}
 QLabel#inlineWarning {{ color: {WARNING}; font-size: {px['callout']}px; font-weight: 500; }}
 QLineEdit#searchBox[large="true"] {{ font-size: {px['headline']}px; padding: 12px 14px 12px 14px; border-radius: {RADIUS_M}px; }}
 QLineEdit#searchBox[large="true"]:focus {{ padding: 11px 13px 11px 13px; }}
-QLabel#dialogTitle {{ font-size: {px['headline'] + 2}px; font-weight: 600; }}
+QLabel#dialogTitle {{ font-family: "{DISPLAY_FAMILY}"; font-size: {px['title']}px; font-weight: 500; }}
 QMessageBox {{ background: {SURFACE}; }}
 QMessageBox QLabel {{ color: {TEXT_SOFT}; font-size: {px['body']}px; }}
 
 /* ---- player ---- */
-#playerBar {{ background: {BG}; }}
+#playerBar {{
+    background: {rgba(SCREEN_BLACK, 0.94)}; border: 1px solid {rgba(TEXT, 0.16)};
+    border-radius: {RADIUS_M}px;
+}}
 #playerTitle {{ color: {TEXT}; font-size: {px['headline']}px; font-weight: 600; }}
 #playerNote {{ color: {TEXT_DIM}; font-size: {px['callout']}px; }}
 #playerTime {{ color: {TEXT_SOFT}; font-size: {px['callout']}px; font-weight: 500; }}
 #playerHud {{
     background: {rgba('#000000', 0.62)}; color: #ffffff; border: none; border-radius: {RADIUS_L}px;
-    font-size: {px['title']}px; font-weight: 600; padding: 10px 24px;
+    font-size: {px['headline']}px; font-weight: 600; padding: 10px 24px;
 }}
 """
 
@@ -407,16 +405,21 @@ def font_family() -> str:
 
 def apply(app: QApplication) -> None:
     """Install the font, palette and style sheet on *app* and keep them in step with the theme."""
-    global _focus_policy
+    global _focus_policy, _fonts_loaded
+    if not _fonts_loaded:
+        for path in sorted(FONT_DIR.iterdir()) if FONT_DIR.is_dir() else ():
+            if path.suffix in {".ttf", ".otf"}:
+                QFontDatabase.addApplicationFont(str(path))
+        _fonts_loaded = True
     app.setStyle("Fusion")
     font = QFont(font_family())
     font.setPixelSize(TYPE["body"][0])
     font.setHintingPreference(QFont.HintingPreference.PreferNoHinting)
     app.setFont(font)
-    _focus_policy = _FocusPolicy(app)
-    app.installEventFilter(_focus_policy)
+    if _focus_policy is None:
+        _focus_policy = _FocusPolicy(app)
+        app.installEventFilter(_focus_policy)
     _restyle(app)
-    manager.subscribe(lambda _palette, app=app: _restyle(app))
 
 
 def _restyle(app: QApplication) -> None:
@@ -456,7 +459,16 @@ def ui_font(pixel_size: int, weight: QFont.Weight = QFont.Weight.Normal, trackin
 def type_font(role: str) -> QFont:
     """The font for a type-ramp role (see TYPE)."""
     size, weight, tracking = TYPE[role]
+    if role in {"largeTitle", "title"}:
+        return display_font(size, weight)
     return ui_font(size, weight, tracking)
+
+
+def display_font(size: int, weight: QFont.Weight = QFont.Weight.Medium) -> QFont:
+    """Native text rasterization for book and screening titles."""
+    font = ui_font(size, weight, -0.7)
+    font.setFamilies([DISPLAY_FAMILY, "Georgia", "serif"])
+    return font
 
 
 def app_icon() -> QIcon:

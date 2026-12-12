@@ -1,8 +1,8 @@
 # Chrysa
 
 An offline, open-source media center for the movies and TV shows already on your disk.
-Dark Netflix-style interface, embedded player (libVLC) and automatic resume. Your
-library works entirely offline; the internet is used only in the four situations listed
+Signature desktop interface, embedded player (libVLC) and automatic resume. Your
+library works entirely offline; the internet is used only in the situations listed
 under [When Chrysa uses the internet](#when-chrysa-uses-the-internet).
 
 ![Chrysa](screenshot.png)
@@ -18,15 +18,18 @@ same path and start in a fraction of a second.
 
 ## When Chrysa uses the internet
 
-Browsing, playing, resuming, searching and scanning your library never touch the network, and neither
-does anything in **SOMNIUM**. Chrysa goes online only:
+Browsing, playing, resuming, local searching and scanning your library work offline. Chrysa goes online only:
 
 1. **In Veil** (search, or Paste Link), and only after you press *Allow Internet Access*.
 2. **When you press *Fetch Subtitles*** (subtitles are searched online and saved next to the video).
 3. **When you press *Fetch Details*** (plots, ratings and artwork from TVMaze and Wikipedia;
    only titles are sent).
-4. **Once a day, to check for updates** (a single `git fetch` from GitHub, see
-   [Updating](#updating)). You can turn the automatic update off in *More ▸ Update Automatically*.
+4. **Each time it opens, to check for updates** (a `git fetch` from GitHub for Chrysa and a tag listing
+   for yt-dlp, see [Updating](#updating)), and **when a Veil download starts or finishes**, to fetch its
+   poster from TVMaze or Wikipedia (only the title is sent). Switch the launch check off in
+   *Settings ▸ Check for Updates at Launch*.
+5. **When you install a local model** from *Settings ▸ Somnium Settings…*. The download contains model weights
+   and runtime files. Visual search and transcription run offline after installation.
 
 Nothing else is sent anywhere, and there are no accounts, API keys or analytics.
 
@@ -46,8 +49,7 @@ and Chrysa as before. Switching never restarts a download, a search, an analysis
 ## SOMNIUM
 
 SOMNIUM studies the videos already in your library, **locally**, and shows you your collection through
-its pictures rather than its posters. Nothing is uploaded and no account, key or model download is
-involved.
+its pictures. Frame analysis and dialogue search work without downloading a model.
 
 - **Frames that say something.** For every movie and episode, Somnium's analysis engine samples moments
   across the runtime (skipping logos and credits), measures each picture (exposure, contrast, sharpness,
@@ -56,12 +58,23 @@ involved.
 - **The destination.** A full-bleed hero of the best frames across your library, *Recently studied*
   titles, and *Moments*: click any frame to play the film from that second in Chrysa's player. A title
   opens its own contact sheet of frames in order, each with its palette and timecode.
+- **Scene Explorer.** Open it from a movie, episode or Somnium title sheet to browse visual sequences
+  or individual shots. Click a timestamped tile to play from its start. The player's timeline shows
+  cached thumbnails while you scrub, once that title's timeline has been indexed.
+- **Dialogue Search.** Search indexed text subtitles from Somnium and play from a matching line.
+  Embedded and text sidecar subtitles are read on this computer.
+- **Scene Search and transcription.** Optional CPU models add search by visual description and
+  on-request generation of subtitles for titles without usable indexed text tracks. Generated tracks
+  appear in the player and can be exported as SRT or WebVTT.
+- **Discover and watch.** Movie and episode details can open Cinematic DNA, Find Similar, and silent
+  previews. The Library can show Atmosphere and Tonight’s Selection shelves. In playback, **R** replays
+  dialogue, **C** opens playback actions, and **Ctrl+M** saves a favourite moment.
 - **Spoiler protection** (on by default): for anything you have not finished, frames come only from early
   on, or from before where you stopped. A title's sheet tells you how many are hidden.
 - **It stays out of your way.** Analysis pauses the moment you start watching something, while the
   computer is busy, hot or low on memory, and on battery unless you are away. It never runs as a resident
   process: the engine starts when there is work and exits when there is none. Modes: *Automatic*
-  (default), *Idle Only*, *Balanced*, *Performance*, *Paused*, in *More ▸ Somnium Settings…*, which also
+  (default), *Idle Only*, *Balanced*, *Performance*, *Paused*, in *Settings ▸ Somnium Settings…*, which also
   shows the queue, storage used, and lets you analyse again or clear everything Somnium made.
 - **What arrives through Veil** is studied once it has passed validation and entered the library; files
   in quarantine never are. Renamed or moved files keep what was learned about them; two copies of one
@@ -70,8 +83,7 @@ involved.
   are installed (`sudo apt install cmake ninja-build g++`; about 10 seconds). Without it, Chrysa and Veil
   work exactly as before and SOMNIUM offers to build it. It needs the same `ffmpeg` Chrysa already uses.
 
-What exists today and what comes next (scene and dialogue search, atmospheres, cinematic DNA,
-recommendations, playback intelligence) is tracked in [`progress.md`](progress.md); the design is in
+Implementation, measurements, and remaining validation are tracked in [`progress.md`](progress.md); the design is in
 [`docs/`](docs/SOMNIUM_ARCHITECTURE.md).
 
 ## What it does
@@ -137,9 +149,9 @@ recommendations, playback intelligence) is tracked in [`progress.md`](progress.m
     download folder as a search result. The engine is the **local yt-dlp checkout** (`../yt-dlp` next to the
     Chrysa folder, or `CHRYSA_YTDLP_DIR`), imported by `chrysa/ytdlp.py`; no global `yt-dlp`, pip copy or
     online service is used, and the link is passed through yt-dlp's Python API, never through a shell.
-    `./run.sh` clones it there the first time if it is missing
-    (`git clone --depth 1 https://github.com/yt-dlp/yt-dlp.git ../yt-dlp`) and never updates it by itself;
-    when a site stops working, update it with `git -C ../yt-dlp pull`.
+    `./run.sh` clones yt-dlp's newest release there the first time if it is missing, and each time Chrysa
+    opens it moves the checkout to yt-dlp's newest release in the background and shows **"Veil is Updated"**
+    (a checkout with local edits, or one already newer than the release, is left alone).
     If an attempt fails, `chrysa/linkdl.py` reads *why* and makes at most three deliberate retries: a patient
     retry for flaky connections, IPv4 (or IPv6) when the error is an address-family problem, the proxy you
     entered, your browser's sign-in (read locally by yt-dlp, never copied or shown) when a login is needed,
@@ -198,22 +210,21 @@ download) and it keeps itself up to date:
 
 ```
 git clone https://github.com/AliAhmed-ui/Chrysa.git
-git clone --depth 1 https://github.com/yt-dlp/yt-dlp.git   # optional: ./run.sh does this if it is missing
-cd Chrysa && ./run.sh
+cd Chrysa && ./run.sh            # add --with-models to install Somnium's local AI without being asked
 ```
 
 
-- **Once a day**, a few seconds after the window opens, Chrysa asks GitHub whether a newer
-  version exists. If so it installs it by itself and tells you in the status line and the
-  *Activity* log. **Restart Chrysa to start using it.**
-- You never need to know which files changed. The next launch of `./run.sh` installs any
-  new Python requirements, and the library database upgrades itself. Your library, watch
-  history and settings live outside the program folder (see
-  [Where things live](#where-things-live)) and are untouched by an update.
-- *More ▸ Check for Updates Now* checks immediately; *More ▸ Update Automatically* switches
-  the daily check and the automatic install off. With it off, Chrysa never contacts GitHub
-  by itself; *Check for Updates Now* then only reports whether something new is out, and you
-  install it with `git pull` (or by switching the option back on).
+- **Every time Chrysa opens**, a few seconds after the window appears, it asks GitHub in the
+  background whether a newer version exists. If one does, it asks **"Update and Restart"** or
+  **"Later"**; nothing is installed without that answer. After updating it restarts by itself.
+- **yt-dlp** (Veil's Paste Link engine) is checked at the same time and moved to its newest release
+  without asking; a desktop notification says **"Veil is Updated"**.
+- You never need to know which files changed. Changed Python requirements are installed with the
+  update, the restart goes through `./run.sh` (which also rebuilds Somnium's engine), and the library
+  database upgrades itself. Your library, watch history and settings live outside the program folder
+  (see [Where things live](#where-things-live)) and are untouched by an update.
+- *Settings ▸ Check for Updates Now* checks immediately; *Settings ▸ Check for Updates at Launch*
+  switches both launch checks off. With it off, Chrysa never contacts GitHub by itself.
 - Updates only ever fast-forward the checkout. If you edited files in the Chrysa folder or
   made local commits, Chrysa tells you instead of overwriting anything; run `git pull`
   yourself after committing or stashing.
@@ -224,8 +235,8 @@ cd Chrysa && ./run.sh
 To update by hand at any time: `git pull`, then `./run.sh`.
 
 Updates are fetched from `github.com/AliAhmed-ui/Chrysa` (`chrysa/updater.py`), which means
-you run the code published there. Turn automatic updates off if you would rather review
-changes before taking them. Set `CHRYSA_NO_UPDATE_CHECK=1` to disable the daily check entirely.
+you run the code published there. Decline the prompt (or switch the launch check off) if you would
+rather review changes before taking them. Set `CHRYSA_NO_UPDATE_CHECK=1` to disable the launch checks entirely.
 
 ## Keyboard and mouse
 
@@ -356,8 +367,10 @@ Built with [PyQt6](https://www.riverbankcomputing.com/software/pyqt/),
 [libVLC](https://www.videolan.org/vlc/libvlc.html), [FFmpeg](https://ffmpeg.org/) and
 [guessit](https://github.com/guessit-io/guessit).
 
-## Switching the look
+## Chrysa Signature
 
-The GUI is selected in `chrysa/design.py`: `ACTIVE = "ui_apple"` is the Apple-inspired design
-(Dark and Light themes, plus the four original themes), `ACTIVE = "ui"` is the original neon design.
-Change that one line to switch; both packages stay in the repository.
+The active desktop interface uses the Obsidian Signature design system. Saved appearance
+choices migrate automatically on launch. See [the design system](SIGNATURE_DESIGN_SYSTEM.md)
+and [visual QA](docs/signature-screenshots/README.md).
+
+The original neon GUI remains selectable for development through `chrysa/design.py`.

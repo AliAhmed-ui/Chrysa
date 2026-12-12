@@ -88,9 +88,45 @@ class NativeWorker(TempDirCase):
                 return seen
         self.fail("the worker did not finish in time")
 
+    def _cut_clip(self) -> Path:
+        path = self.media_dir / "cuts.mkv"
+        if not path.exists():  # three unlike pictures joined by hard cuts at 10 s and 20 s
+            subprocess.run(
+                ["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", "mandelbrot=size=320x180:rate=24",
+                 "-f", "lavfi", "-i", "testsrc2=size=320x180:rate=24", "-f", "lavfi", "-i", "smptebars=size=320x180:rate=24",
+                 "-filter_complex", "[0:v]trim=0:10,setpts=PTS-STARTPTS[a];[1:v]trim=0:10,setpts=PTS-STARTPTS[b];"
+                 "[2:v]trim=0:10,setpts=PTS-STARTPTS[c];[a][b][c]concat=n=3:v=1:a=0[o]", "-map", "[o]",
+                 "-c:v", "libx264", "-preset", "ultrafast", "-g", "24", "-pix_fmt", "yuv420p", str(path)],
+                check=True, capture_output=True)
+        return path
+
+    def test_shots_are_found_at_the_cuts_and_a_resume_gives_the_same_answer(self):
+        clip = self._cut_clip()
+        job = {"id": "s", "path": str(clip), "stages": ["probe", "shots"], "options": {"segment_seconds": 12}}
+        seen = self.run_job(job)
+        self.assertEqual(seen[-1]["type"], "job_done", seen[-1])
+        result = next(m["result"] for m in seen if m["type"] == "stage_done" and m["stage"] == "shots")
+        starts = [round(s["s"]) for s in result["shots"] if s["k"] != "start"]
+        self.assertTrue(10 in starts and 20 in starts, result["shots"])
+        for shot in result["shots"]:
+            self.assertEqual(len(shot["g"]), 128)
+        self.assertAlmostEqual(result["shots"][-1]["e"], 30.0, delta=0.1)
+        # every shot ends where the next begins
+        for a, b in zip(result["shots"], result["shots"][1:]):
+            self.assertAlmostEqual(a["e"], b["s"], places=3)
+        checkpoints = [m for m in seen if m["type"] == "checkpoint" and m["stage"] == "shots"]
+        self.assertGreaterEqual(len(checkpoints), 2)
+        # resume from the first checkpoint: the same shots come out
+        probe = next(m["result"] for m in seen if m["type"] == "stage_done" and m["stage"] == "probe")
+        again = self.run_job({**job, "stages": ["shots"], "probe": probe,
+                              "resume": {"shots": checkpoints[0]["cursor"]}})
+        result2 = next(m["result"] for m in again if m["type"] == "stage_done" and m["stage"] == "shots")
+        self.assertEqual([(s["s"], s["e"], s["k"]) for s in result2["shots"]],
+                         [(s["s"], s["e"], s["k"]) for s in result["shots"]])
+
     def test_ready_message_describes_the_worker(self):
         self.assertEqual(self.ready["protocol"], 1)
-        self.assertEqual(self.ready["versions"], {"probe": 1, "frames": 1})
+        self.assertEqual(self.ready["versions"], {"probe": 1, "frames": 1, "audio": 1, "shots": 2, "timeline": 1})
         self.assertTrue(self.ready["ffmpeg"] and self.ready["ffprobe"])
 
     def test_probe_frames_and_timestamps(self):
@@ -138,6 +174,48 @@ class NativeWorker(TempDirCase):
             self.assertTrue(12.0 <= frame["time"] <= 16.05, frame["time"])  # the picture is on screen 12 s - 16 s
             picture = jpeg_pixels(Path(frame["path"]), 64, 28)
             self.assertGreater(sum(picture) / len(picture), 40)  # and what was stored is that picture, not black
+
+    def test_audio_measures_silence_and_level_spread(self):
+        clip = self.tmp / "levels.mkv"
+        make_clip(clip, 6, source="testsrc2", size="160x90", extra=[
+            "-f", "lavfi", "-i", "aevalsrc='if(lt(t,2),0,if(lt(t,4),0.05,0.5))*sin(2*PI*440*t)':s=16000",
+            "-c:a", "pcm_s16le", "-shortest",
+        ])
+        results = self.run_job({"id": "levels", "path": str(clip), "stages": ["probe", "audio"]})
+        self.assertEqual(results[-1]["type"], "job_done", results[-1])
+        summary = next(m["result"] for m in results if m["type"] == "stage_done" and m["stage"] == "audio")
+        self.assertAlmostEqual(summary["silence"], 1 / 3, delta=0.03)
+        self.assertAlmostEqual(summary["range_db"], 20, delta=2)
+        self.assertAlmostEqual(summary["true_peak_db"], -6.02, delta=0.5)
+        self.assertLess(summary["integrated_lufs"], -9)
+
+    def test_timeline_samples_match_their_time_and_resume(self):
+        job = {"id": "timeline", "path": str(self.clip), "stages": ["probe", "timeline"],
+               "output_dir": str(self.tmp / "frames")}
+        seen = self.run_job(job)
+        self.assertEqual(seen[-1]["type"], "job_done", seen[-1])
+        results = {m["stage"]: m["result"] for m in seen if m["type"] == "stage_done"}
+        samples = results["timeline"]["samples"]
+        self.assertGreater(len(samples), 25)
+        self.assertTrue(all(0.0 <= f["t"] < 60.0 for f in samples))
+        for frame in samples[3::10]:
+            # Use the centre picture (remove the pad), then compare the reported frame to neighbours.
+            picture = subprocess.run(
+                ["ffmpeg", "-v", "error", "-i", frame["path"], "-vf", "crop=224:94,scale=160:68,format=gray",
+                 "-f", "rawvideo", "pipe:1"], check=True, capture_output=True,
+            ).stdout
+            when = frame["t"]
+            here = difference(picture, frame_at(self.clip, when, 160, 68))
+            nearby = min(difference(picture, frame_at(self.clip, when + d, 160, 68)) for d in (-1, 1))
+            self.assertLess(here, nearby, when)
+        cursor = next(m["cursor"] for m in seen if m["type"] == "checkpoint" and m["stage"] == "timeline")
+        self.assertEqual(cursor["next"], 15)
+        resumed = self.run_job({**job, "stages": ["timeline"], "probe": results["probe"],
+                                "resume": {"timeline": cursor}})
+        self.assertEqual(resumed[-1]["type"], "job_done", resumed[-1])
+        after = next(m["result"] for m in resumed if m["type"] == "stage_done")
+        self.assertEqual(after["samples"], samples)
+        self.assertEqual({str(p) for p in (self.tmp / "frames").rglob("*.jpg")}, {f["path"] for f in samples})
 
     def test_cancel_then_resume_from_the_checkpoint(self):
         options = {"frame_count": 4, "candidates": 12, "frame_width": 320, "hero_width": 0}

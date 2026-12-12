@@ -13,7 +13,7 @@ from chrysa import downloads, linkdl  # noqa: E402
 try:
     from PyQt6.QtCore import Qt
     from PyQt6.QtTest import QTest
-    from PyQt6.QtWidgets import QApplication
+    from PyQt6.QtWidgets import QApplication, QLabel
 
     from chrysa.ui_apple import theme
     from chrysa.ui_apple.download_view import DownloadPage, ElidedLabel
@@ -259,7 +259,7 @@ class PasteLink(unittest.TestCase):
     def test_header_keeps_the_title_whole_at_the_smallest_window(self):
         self.page.resize(960, 640)
         QApplication.processEvents()
-        title = self.page.findChild(type(self.page.hint), "pageTitle")
+        title = self.page.findChild(QLabel, "pageTitle")
         self.assertGreaterEqual(title.width(), title.sizeHint().width())
 
 

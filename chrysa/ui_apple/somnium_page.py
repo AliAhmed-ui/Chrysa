@@ -1,51 +1,50 @@
-"""The SOMNIUM destination: the Library as Somnium has come to see it.
-
-A screening room rather than a dashboard: a dark canvas in every theme, real frames chosen by the worker,
-editorial type, and as little chrome as possible. Everything shown is something Somnium actually measured
-or extracted; when it has nothing yet, it says so and shows nothing in its place.
-
-Layout: a full-bleed hero (the most appealing frames across the Library, one title at a time), then
-*Recently studied* (titles) and *Moments* (single frames) as contact sheets. A title opens its own sheet of
-frames in order. Clicking a frame plays the film from that moment in Chrysa's player; nothing is played or
-managed here.
-"""
+"""Somnium archive, scene and dialogue analysis views."""
 
 from __future__ import annotations
 
+import html
 import math
+import re
 from dataclasses import dataclass
+from pathlib import Path
 
-from PyQt6.QtCore import QEasingCurve, QPoint, QPointF, QRectF, QSize, Qt, QTimer, QVariantAnimation, pyqtSignal
+from PyQt6.QtCore import QEvent, QEasingCurve, QPoint, QPointF, QRectF, QSize, Qt, QTimer, QVariantAnimation, pyqtSignal
 from PyQt6.QtGui import QColor, QFont, QFontMetricsF, QKeySequence, QLinearGradient, QPainter, QPainterPath, QPen, QShortcut
 from PyQt6.QtWidgets import (
     QApplication,
+    QCheckBox,
+    QFileDialog,
     QHBoxLayout,
     QLabel,
+    QLineEdit,
     QMenu,
+    QMessageBox,
     QPushButton,
+    QScrollArea,
     QSizePolicy,
     QStackedWidget,
     QToolButton,
+    QToolTip,
     QVBoxLayout,
     QWidget,
 )
 
 from ..models import Media, format_clock, format_duration, plural
+from ..somnium import dialogue, transcription
 from . import icons, theme
+from .pages import SeasonBox
+from .signature import Rule, heading
 from .widgets import PlayButton, SmoothScrollArea, paint_placeholder
 
 KICKER_TRACKING = 1.6
 
 
 def canvas() -> QColor:
-    """The screening-room background: the theme's own dark, deepened; a neutral near-black in light themes."""
-    if theme.SCHEME == "dark":
-        return QColor(theme.mix(theme.BG, "#000000", 0.55))
-    return QColor("#101012")
+    return QColor(theme.GRAPHITE)
 
 
 def white(alpha: float) -> QColor:
-    colour = QColor(255, 255, 255)
+    colour = QColor(theme.SILVER)
     colour.setAlphaF(alpha)
     return colour
 
@@ -67,32 +66,38 @@ def describe(media: Media | None, fallback: str) -> tuple[str, str]:
 
 
 def _style() -> str:
-    px = {role: spec[0] for role, spec in theme.TYPE.items()}
     return f"""
-#somniumPage QLabel {{ background: transparent; color: rgba(255, 255, 255, 0.92); }}
-#somniumPage QLabel#smTitle {{ color: #ffffff; font-size: {px['largeTitle'] + 4}px; font-weight: 700; }}
-#somniumPage QLabel#smBody {{ color: rgba(255, 255, 255, 0.62); font-size: {px['body'] + 1}px; }}
-#somniumPage QLabel#smSection {{ color: rgba(255, 255, 255, 0.94); font-size: {px['headline'] + 2}px; font-weight: 600; }}
-#somniumPage QLabel#smMeta {{ color: rgba(255, 255, 255, 0.50); font-size: {px['footnote']}px; }}
-#somniumPage QLabel#smKicker {{ color: rgba(255, 255, 255, 0.50); }}
-#somniumPage QLabel#smStatus {{ color: rgba(255, 255, 255, 0.78); font-size: {px['footnote']}px; font-weight: 500; }}
-#somniumPage QPushButton#smQuiet {{
-    background: rgba(255, 255, 255, 0.08); color: rgba(255, 255, 255, 0.92); border: 1px solid rgba(255, 255, 255, 0.10);
-    border-radius: {theme.RADIUS_M}px; padding: 0 18px; font-size: {px['body']}px; font-weight: 600; min-height: 38px;
+#somniumPage QLabel {{ background: transparent; color: {theme.SILVER}; }}
+#somniumPage QLabel#smTitle {{
+    color: {theme.TEXT}; font-family: "{theme.DISPLAY_FAMILY}"; font-size: {theme.TYPE['largeTitle'][0]}px; font-weight: 500;
 }}
-#somniumPage QPushButton#smQuiet:hover {{ background: rgba(255, 255, 255, 0.14); }}
-#somniumPage QPushButton#smQuiet:pressed {{ background: rgba(255, 255, 255, 0.20); }}
-#somniumPage QPushButton#smQuiet:focus {{ border: 2px solid {theme.FOCUS_RING}; }}
-#somniumPage QPushButton#smLink {{
-    background: transparent; border: none; color: rgba(255, 255, 255, 0.70); padding: 4px 6px;
-    font-size: {px['footnote']}px; font-weight: 600;
+#somniumPage QLabel#smSection {{
+    color: {theme.TEXT}; font-family: "{theme.DISPLAY_FAMILY}"; font-size: {theme.TYPE['title'][0]}px; font-weight: 500;
 }}
-#somniumPage QPushButton#smLink:hover {{ color: #ffffff; }}
-#somniumPage QToolButton#smBack {{
-    background: transparent; border: none; color: rgba(255, 255, 255, 0.70); font-size: {px['callout']}px;
-    font-weight: 600; padding: 6px 10px 6px 4px;
+#somniumPage QLabel#smBody {{ color: {theme.SILVER}; font-size: {theme.TYPE['body'][0]}px; }}
+#somniumPage QLabel#smMeta, #somniumPage QLabel#smKicker, #somniumPage QLabel#smStatus {{
+    color: {theme.SILVER_DIM}; font-size: {theme.TYPE['footnote'][0]}px;
 }}
-#somniumPage QToolButton#smBack:hover {{ color: #ffffff; background: rgba(255, 255, 255, 0.06); }}
+#somniumPage QCheckBox {{ color: {theme.SILVER}; }}
+#somniumPage QComboBox, #somniumPage QPushButton#smQuiet, #somniumPage QLineEdit#smSearch {{
+    background: {theme.GRAPHITE_RAISED}; color: {theme.TEXT}; border: 1px solid {theme.GRAPHITE_SEAM};
+    border-radius: {theme.RADIUS_S}px; min-height: 24px;
+}}
+#somniumPage QPushButton#smQuiet:hover, #somniumPage QComboBox:hover {{ background: {theme.mix(theme.GRAPHITE_RAISED, theme.SILVER, 0.09)}; }}
+#somniumPage QComboBox:focus, #somniumPage QPushButton#smQuiet:focus, #somniumPage QLineEdit#smSearch:focus {{
+    border-color: {theme.SILVER};
+}}
+#somniumPage QLineEdit#smSearch {{ min-height: 28px; padding: 5px 12px; }}
+#somniumPage QPushButton#smLink, #somniumPage QToolButton#smBack {{
+    background: transparent; border: 1px solid transparent; color: {theme.SILVER}; padding: 5px 8px;
+    font-size: {theme.TYPE['callout'][0]}px;
+}}
+#somniumPage QPushButton#smLink:hover, #somniumPage QToolButton#smBack:hover {{ background: {theme.GRAPHITE_RAISED}; }}
+#somniumPage QPushButton#smLink:focus, #somniumPage QToolButton#smBack:focus {{ border-color: {theme.SILVER}; }}
+#somniumPage QLabel#smQuote {{
+    color: {theme.TEXT}; font-family: "{theme.DISPLAY_FAMILY}"; font-size: 24px; font-weight: 500;
+}}
+#somniumPage #quietRule {{ background: {theme.GRAPHITE_SEAM}; }}
 #somniumPage QScrollArea, #somniumPage QScrollArea > QWidget > QWidget {{ background: transparent; }}
 """
 
@@ -109,6 +114,7 @@ class SheetEntry:
     detail: str           # second caption line, or the timecode
     payload: object       # handed back on click
     palette: list | None = None
+    tooltip: str = ""
 
 
 class ContactSheet(QWidget):
@@ -122,9 +128,10 @@ class ContactSheet(QWidget):
     menuRequested = pyqtSignal(object, QPoint)
 
     STYLES = {  # target tile width, gap, caption height under the picture
-        "titles": (360, 18, 50),
+        "titles": (292, 18, 50),
         "moments": (264, 6, 0),
-        "frames": (300, 14, 30),
+        "frames": (240, 12, 34),
+        "scenes": (255, 14, 52),
     }
 
     def __init__(self, images, style: str = "moments", parent: QWidget | None = None) -> None:
@@ -133,9 +140,12 @@ class ContactSheet(QWidget):
         self._style = style
         self._entries: list[SheetEntry] = []
         self._cells: list[QRectF] = []
+        self._columns, self._row_height, self._column_width = 1, 1, 1
         self._hover = -1
         self._hover_level = 0.0
         self._pressed = -1
+        self._active = 0
+        self.setAccessibleName({"titles": "Analysed titles", "moments": "Moments", "frames": "Film frames", "scenes": "Scene timeline"}[style])
         self.setMouseTracking(True)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
@@ -148,6 +158,9 @@ class ContactSheet(QWidget):
 
     def set_entries(self, entries: list[SheetEntry]) -> None:
         self._entries = list(entries)
+        self._active = min(self._active, max(0, len(entries) - 1))
+        self.setFocusPolicy(Qt.FocusPolicy.TabFocus if entries else Qt.FocusPolicy.NoFocus)
+        self._describe_active()
         self._hover = -1
         self._layout()
         self.update()
@@ -166,6 +179,9 @@ class ContactSheet(QWidget):
         columns = max(2, int((width + gap) // (target + gap)))
         cell_w = (width - gap * (columns - 1)) / columns
         pic_h = round(cell_w * 9 / 16)
+        self._columns = columns
+        self._row_height = max(1, pic_h + caption + gap)
+        self._column_width = max(1, cell_w + gap)
         self._cells = []
         for index in range(len(self._entries)):
             row, column = divmod(index, columns)
@@ -180,10 +196,21 @@ class ContactSheet(QWidget):
 
     def _index_at(self, pos: QPointF) -> int:
         caption = self.STYLES[self._style][2]
-        for index, cell in enumerate(self._cells):
-            if cell.adjusted(0, 0, 0, caption).contains(pos):
+        row = math.floor(pos.y() / self._row_height)
+        column = math.floor(pos.x() / self._column_width)
+        index = row * self._columns + column
+        if row >= 0 and 0 <= column < self._columns and index < len(self._cells):
+            if self._cells[index].adjusted(0, 0, 0, caption).contains(pos):
                 return index
         return -1
+
+    def event(self, event) -> bool:
+        if event.type() == QEvent.Type.ToolTip:
+            index = self._index_at(QPointF(event.pos()))
+            if index >= 0 and self._entries[index].tooltip:
+                QToolTip.showText(event.globalPos(), self._entries[index].tooltip, self)
+                return True
+        return super().event(event)
 
     def _set_hover(self, index: int) -> None:
         if index != self._hover:
@@ -195,7 +222,10 @@ class ContactSheet(QWidget):
             self._fade.stop()
             self._hover_level = 0.0
             if index >= 0:
-                self._fade.start()
+                if theme.reduced_motion():
+                    self._set_hover_level(1)
+                else:
+                    self._fade.start()
         self.setCursor(Qt.CursorShape.PointingHandCursor if index >= 0 else Qt.CursorShape.ArrowCursor)
 
     def mouseMoveEvent(self, event) -> None:
@@ -219,6 +249,47 @@ class ContactSheet(QWidget):
         if index >= 0:
             self.menuRequested.emit(self._entries[index].payload, event.globalPos())
 
+    def _describe_active(self) -> None:
+        if not self._entries:
+            self.setAccessibleDescription("")
+            return
+        entry = self._entries[self._active]
+        self.setAccessibleDescription(" / ".join(value for value in (entry.title, entry.detail) if value))
+
+    def keyPressEvent(self, event) -> None:
+        if not self._entries:
+            super().keyPressEvent(event)
+            return
+        key = event.key()
+        offset = {Qt.Key.Key_Left: -1, Qt.Key.Key_Right: 1,
+                  Qt.Key.Key_Up: -self._columns, Qt.Key.Key_Down: self._columns}.get(key)
+        if offset is not None:
+            self._active = max(0, min(len(self._entries) - 1, self._active + offset))
+            self._describe_active()
+            cell = self._cells[self._active]
+            ancestor = self.parentWidget()
+            while ancestor is not None and not isinstance(ancestor, QScrollArea):
+                ancestor = ancestor.parentWidget()
+            if ancestor is not None:
+                point = self.mapTo(ancestor.widget(), cell.center().toPoint())
+                ancestor.ensureVisible(point.x(), point.y(), 8, math.ceil(cell.height() / 2))
+            self.update()
+        elif key in (Qt.Key.Key_Return, Qt.Key.Key_Enter, Qt.Key.Key_Space):
+            self.activated.emit(self._entries[self._active].payload)
+        elif key == Qt.Key.Key_Menu or (key == Qt.Key.Key_F10 and event.modifiers() & Qt.KeyboardModifier.ShiftModifier):
+            self.menuRequested.emit(self._entries[self._active].payload,
+                                    self.mapToGlobal(self._cells[self._active].center().toPoint()))
+        else:
+            super().keyPressEvent(event)
+
+    def focusInEvent(self, event) -> None:
+        super().focusInEvent(event)
+        self.update()
+
+    def focusOutEvent(self, event) -> None:
+        super().focusOutEvent(event)
+        self.update()
+
     def paintEvent(self, event) -> None:
         painter = QPainter(self)
         painter.setRenderHints(QPainter.RenderHint.Antialiasing | QPainter.RenderHint.SmoothPixmapTransform
@@ -227,9 +298,13 @@ class ContactSheet(QWidget):
         caption = self.STYLES[self._style][2]
         radius = float(theme.RADIUS_S if self._style != "titles" else theme.RADIUS_M)
         dpr = self.devicePixelRatioF()
-        for index, (entry, cell) in enumerate(zip(self._entries, self._cells)):
+        first = max(0, math.floor(exposed.top() / self._row_height) * self._columns)
+        last = min(len(self._cells), (math.floor(exposed.bottom() / self._row_height) + 1) * self._columns)
+        for index in range(first, last):
+            entry, cell = self._entries[index], self._cells[index]
             if not cell.adjusted(0, 0, 0, caption).intersects(exposed):
                 continue
+            focused = self.hasFocus() and index == self._active
             hovered = index == self._hover
             clip = QPainterPath()
             clip.addRoundedRect(cell, radius, radius)
@@ -250,7 +325,7 @@ class ContactSheet(QWidget):
                 self._paint_overlay(painter, cell, entry)
             painter.restore()
             painter.setBrush(Qt.BrushStyle.NoBrush)
-            painter.setPen(QPen(white(0.10 + (0.22 * self._hover_level if hovered else 0.0)), 1))
+            painter.setPen(QPen(QColor(theme.SILVER) if focused else white(0.17 + (0.22 * self._hover_level if hovered else 0.0)), 2 if focused else 1))
             painter.drawRoundedRect(cell.adjusted(0.5, 0.5, -0.5, -0.5), radius, radius)
             if caption:
                 self._paint_caption(painter, cell, entry)
@@ -275,7 +350,7 @@ class ContactSheet(QWidget):
                          QFontMetricsF(small).elidedText(entry.detail, Qt.TextElideMode.ElideRight, width))
 
     def _paint_caption(self, painter: QPainter, cell: QRectF, entry: SheetEntry) -> None:
-        if self._style == "titles":
+        if self._style in ("titles", "scenes"):
             font = theme.ui_font(14, QFont.Weight.DemiBold)
             painter.setFont(font)
             painter.setPen(white(0.92))
@@ -324,10 +399,9 @@ class HeroSlide:
 class SomniumHero(QWidget):
     """Full-bleed frames from across the Library, one title at a time, cross-fading every few seconds."""
 
-    INTERVAL_MS = 9000
+    INTERVAL_MS = 13000
     playRequested = pyqtSignal(int, float)
     openRequested = pyqtSignal(int)
-    settingsRequested = pyqtSignal()
 
     def __init__(self, images, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -340,20 +414,17 @@ class SomniumHero(QWidget):
 
         self.status = QLabel(self)
         self.status.setObjectName("smStatus")
-        self.settings = QPushButton("Analysis Settings", self)
-        self.settings.setObjectName("smLink")
-        self.settings.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.settings.clicked.connect(self.settingsRequested)
+        self.setMinimumWidth(352)
         self.play = PlayButton("Play from here", self, height=44)
         self.play.clicked.connect(self._play)
         self.open = QPushButton("Open in Chrysa", self)
-        self.open.setObjectName("ghost")
+        self.open.setObjectName("smQuiet")
         self.open.setCursor(Qt.CursorShape.PointingHandCursor)
         self.open.setFixedHeight(44)
         self.open.clicked.connect(lambda: self._slides and self.openRequested.emit(self._slides[self._index].media_id))
 
         self._animation = QVariantAnimation(self)
-        self._animation.setDuration(theme.ms(700))
+        self._animation.setDuration(theme.ms("cinematic"))
         self._animation.setStartValue(0.0)
         self._animation.setEndValue(1.0)
         self._animation.setEasingCurve(QEasingCurve.Type.InOutSine)
@@ -389,7 +460,7 @@ class SomniumHero(QWidget):
         self.update()
 
     def _restart_timer(self) -> None:
-        if len(self._slides) > 1 and self.isVisible():
+        if len(self._slides) > 1 and self.isVisible() and not theme.reduced_motion():
             self._timer.start()
         else:
             self._timer.stop()
@@ -419,16 +490,14 @@ class SomniumHero(QWidget):
             self.playRequested.emit(slide.media_id, slide.time)
 
     def _left(self) -> float:
-        return max(theme.SIDE_MARGIN + 16, self.width() * 0.05)
+        return 16.0
 
     def _place(self) -> None:
         left = round(self._left())
         self.status.adjustSize()
-        self.settings.adjustSize()
-        self.status.move(left, 22)
-        self.settings.move(self.width() - self.settings.width() - left + 6, 16)
-        self.status.setMaximumWidth(max(80, self.width() - self.settings.width() - 3 * left))
-        bottom = self.height() - 64
+        self.status.move(left, 12)
+        self.status.setMaximumWidth(max(80, self.width() - 2 * left))
+        bottom = self.height() - 24
         self.play.adjustSize()
         self.play.resize(self.play.sizeHint())
         self.play.move(left, bottom - self.play.height())
@@ -495,7 +564,7 @@ class SomniumHero(QWidget):
 
         slide = self._slides[self._index]
         left = self._left()
-        available = rect.width() * 0.5
+        available = rect.width() - 2 * left
         baseline = float(self.play.y()) - 26
         font = theme.ui_font(14)
         painter.setFont(font)
@@ -503,7 +572,7 @@ class SomniumHero(QWidget):
         painter.drawText(QPointF(left, baseline), QFontMetricsF(font).elidedText(
             "  ·  ".join(p for p in (slide.detail, format_clock(slide.time)) if p), Qt.TextElideMode.ElideRight, available))
         baseline -= QFontMetricsF(font).height() + 8
-        title = theme.ui_font(44, QFont.Weight.Bold)
+        title = theme.display_font(max(34, min(48, int(rect.width() * 0.084))))
         title.setLetterSpacing(QFont.SpacingType.AbsoluteSpacing, -0.8)
         metrics = QFontMetricsF(title)
         while metrics.horizontalAdvance(slide.heading) > available and title.pixelSize() > 24:
@@ -515,20 +584,16 @@ class SomniumHero(QWidget):
         painter.drawText(origin + QPointF(0, 2), metrics.elidedText(slide.heading, Qt.TextElideMode.ElideRight, available))
         painter.setPen(QColor("#ffffff"))
         painter.drawText(origin, metrics.elidedText(slide.heading, Qt.TextElideMode.ElideRight, available))
-        baseline = origin.y() - metrics.ascent() - 12
-        painter.setFont(kicker_font())
-        painter.setPen(white(0.62))
-        painter.drawText(QPointF(left, baseline), "FROM YOUR ARCHIVE")
 
         self._dots = []
         if len(self._slides) > 1:
             x = rect.right() - self._left() - 14 * (len(self._slides) - 1)
             painter.setPen(Qt.PenStyle.NoPen)
             for index in range(len(self._slides)):
-                dot = QRectF(x + 14 * index - 3, rect.bottom() - 70, 6, 6)
+                dot = QRectF(x + 14 * index - 4, rect.bottom() - 10, 10, 2)
                 self._dots.append(dot)
                 painter.setBrush(white(0.92 if index == self._index else 0.28))
-                painter.drawEllipse(dot)
+                painter.drawRect(dot)
         painter.end()
 
 
@@ -544,22 +609,18 @@ class _StateView(QWidget):
         super().__init__(page)
         self._host, self._page = host, page
         self.kind = ""
-        kicker = QLabel("SOMNIUM")
-        kicker.setObjectName("smKicker")
-        kicker.setFont(kicker_font(12))
-        kicker.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.title = QLabel()
         self.title.setObjectName("smTitle")
-        self.title.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.title.setAlignment(Qt.AlignmentFlag.AlignLeft)
         self.body = QLabel()
         self.body.setObjectName("smBody")
-        self.body.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.body.setAlignment(Qt.AlignmentFlag.AlignLeft)
         self.body.setWordWrap(True)
         self.body.setFixedWidth(560)  # a fixed measure: wrapped text then gets the height it needs
         self.progress = _ProgressLine()
         self.detail = QLabel()
         self.detail.setObjectName("smMeta")
-        self.detail.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.detail.setAlignment(Qt.AlignmentFlag.AlignLeft)
         self.primary = QPushButton()
         self.primary.setObjectName("primary")
         self.primary.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -571,21 +632,18 @@ class _StateView(QWidget):
         self.secondary.clicked.connect(lambda: self._act(self.secondary))
         buttons = QHBoxLayout()
         buttons.setSpacing(12)
-        buttons.addStretch(1)
         buttons.addWidget(self.primary)
         buttons.addWidget(self.secondary)
         buttons.addStretch(1)
 
         column = QVBoxLayout(self)
-        column.setContentsMargins(theme.SIDE_MARGIN, 0, theme.SIDE_MARGIN, 0)
+        column.setContentsMargins(theme.SIDE_MARGIN + 16, 24, theme.SIDE_MARGIN + 16, 24)
         column.addStretch(5)
-        column.addWidget(kicker)
-        column.addSpacing(14)
         column.addWidget(self.title)
         column.addSpacing(10)
-        column.addWidget(self.body, 0, Qt.AlignmentFlag.AlignHCenter)
+        column.addWidget(self.body, 0, Qt.AlignmentFlag.AlignLeft)
         column.addSpacing(24)
-        column.addWidget(self.progress, 0, Qt.AlignmentFlag.AlignHCenter)
+        column.addWidget(self.progress, 0, Qt.AlignmentFlag.AlignLeft)
         column.addSpacing(10)
         column.addWidget(self.detail)
         column.addSpacing(22)
@@ -647,22 +705,39 @@ class _Overview(SmoothScrollArea):
         self.viewport().setAutoFillBackground(False)
         content = QWidget()
         layout = QVBoxLayout(content)
-        layout.setContentsMargins(0, 0, 0, 64)
-        layout.setSpacing(0)
+        layout.setContentsMargins(theme.EDITORIAL_GUTTER, 24, theme.EDITORIAL_GUTTER, 64)
+        layout.setSpacing(24)
         self.hero = SomniumHero(host.images)
         self.hero.playRequested.connect(host.play_at)
         self.hero.openRequested.connect(host.open_in_chrysa)
-        self.hero.settingsRequested.connect(host.show_somnium_settings)
-        layout.addWidget(self.hero)
 
-        body = QVBoxLayout()
-        body.setContentsMargins(theme.SIDE_MARGIN + 16, 8, theme.SIDE_MARGIN + 16, 0)
-        body.setSpacing(16)
         self.titles_label = QLabel("Recently studied")
         self.titles_label.setObjectName("smSection")
         self.titles = ContactSheet(host.images, "titles")
         self.titles.activated.connect(page.open_title)
         self.titles.menuRequested.connect(page.title_menu)
+        archive = QVBoxLayout()
+        archive.setSpacing(14)
+        archive.addWidget(self.titles_label)
+        archive.addWidget(Rule())
+        archive.addWidget(self.titles)
+        archive.addStretch(1)
+
+        self.reference = QWidget()
+        monitor = QVBoxLayout(self.reference)
+        monitor.setContentsMargins(0, 0, 0, 0)
+        monitor.setSpacing(14)
+        monitor.addWidget(heading("Reference monitor", "smSection"))
+        monitor.addWidget(Rule())
+        monitor.addWidget(self.hero)
+        monitor.addStretch(1)
+
+        desk = QHBoxLayout()
+        desk.setSpacing(32)
+        desk.addLayout(archive, 3)
+        desk.addWidget(self.reference, 2)
+        layout.addLayout(desk)
+
         self.moments_label = QLabel("Moments")
         self.moments_label.setObjectName("smSection")
         self.moments_hint = QLabel("Frames Somnium chose across your library. Click one to play from that moment.")
@@ -670,20 +745,131 @@ class _Overview(SmoothScrollArea):
         self.moments = ContactSheet(host.images, "moments")
         self.moments.activated.connect(lambda payload: host.play_at(*payload))
         self.moments.menuRequested.connect(page.moment_menu)
-        body.addWidget(self.titles_label)
-        body.addWidget(self.titles)
-        body.addSpacing(30)
-        body.addWidget(self.moments_label)
-        body.addWidget(self.moments_hint)
-        body.addSpacing(2)
-        body.addWidget(self.moments)
-        layout.addLayout(body)
+        layout.addWidget(self.moments_label)
+        layout.addWidget(self.moments_hint)
+        layout.addWidget(self.moments)
         layout.addStretch(1)
         self.setWidget(content)
 
     def resizeEvent(self, event) -> None:
         super().resizeEvent(event)
-        self.hero.setFixedHeight(max(380, min(640, round(self.viewport().height() * 0.62))))
+        self.hero.setFixedHeight(max(225, min(355, round(self.viewport().width() * 0.19))))
+
+
+class _HitRow(QWidget):
+    """One line of dialogue: the quote, where it is from and when. (Not a QPushButton: a button ignores
+    the height its own layout needs, which squashed wrapped quotes.)"""
+
+    clicked = pyqtSignal()
+
+    def __init__(self, quote_html: str, heading: str, detail: str, clock: str, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        self.setAttribute(Qt.WidgetAttribute.WA_Hover)
+        row = QVBoxLayout(self)
+        row.setContentsMargins(16, 14, 16, 14)
+        row.setSpacing(7)
+        quote = QLabel(quote_html)
+        quote.setObjectName("smQuote")
+        quote.setTextFormat(Qt.TextFormat.RichText)
+        quote.setWordWrap(True)
+        meta = QLabel("  ·  ".join(p for p in (heading, detail, clock) if p))
+        meta.setObjectName("smMeta")
+        for label in (quote, meta):
+            label.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+            row.addWidget(label)
+
+    def click(self) -> None:
+        self.clicked.emit()
+
+    def mouseReleaseEvent(self, event) -> None:
+        if event.button() == Qt.MouseButton.LeftButton and self.rect().contains(event.position().toPoint()):
+            self.click()
+
+    def keyPressEvent(self, event) -> None:
+        if event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter, Qt.Key.Key_Space):
+            self.click()
+        else:
+            super().keyPressEvent(event)
+
+    def paintEvent(self, _event) -> None:
+        if self.underMouse() or self.hasFocus():
+            painter = QPainter(self)
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+            painter.setPen(QPen(QColor(theme.SILVER), 1) if self.hasFocus() else Qt.PenStyle.NoPen)
+            painter.setBrush(QColor(theme.GRAPHITE_RAISED))
+            painter.drawRoundedRect(QRectF(self.rect()), theme.RADIUS_M, theme.RADIUS_M)
+
+
+def highlight(text: str, query: str) -> str:
+    """The quote as HTML with the searched words in bold (case-insensitive; the last one as a prefix)."""
+    words = re.findall(r"\w+", query)
+    safe = html.escape(text, quote=False)
+    if not words:
+        return safe
+    ending = query.endswith((" ", '"'))
+    parts = [rf"\b{re.escape(html.escape(w, quote=False))}" + (r"\w*" if i == len(words) - 1 and not ending else "")
+             for i, w in enumerate(words)]
+    return re.sub("(" + "|".join(parts) + ")", r"<b>\1</b>", safe, flags=re.IGNORECASE)
+
+
+class _DialogueView(SmoothScrollArea):
+    """Results of a dialogue search, best first. Click a line to play from just before it."""
+
+    def __init__(self, host, page: SomniumPage) -> None:
+        super().__init__(page)
+        self._host = host
+        self.viewport().setAutoFillBackground(False)
+        content = QWidget()
+        self.rows = QVBoxLayout(content)
+        self.rows.setContentsMargins(theme.SIDE_MARGIN + 16, 18, theme.SIDE_MARGIN + 16, 64)
+        self.rows.setSpacing(8)
+        self.note = QLabel()
+        self.note.setObjectName("smMeta")
+        self.note.setWordWrap(True)
+        self.rows.addWidget(heading("Dialogue", "smTitle"))
+        self.rows.addWidget(self.note)
+        self.rows.addWidget(Rule())
+        self._hits = QVBoxLayout()
+        self._hits.setSpacing(0)
+        self.rows.addLayout(self._hits)
+        self.rows.addStretch(1)
+        self.setWidget(content)
+        self.first: _HitRow | None = None
+
+    def show_results(self, query: str, results) -> None:
+        while self._hits.count():
+            item = self._hits.takeAt(0)
+            if item.widget() is not None:
+                item.widget().deleteLater()
+        self.first = None
+        for hit, media in results.hits:
+            heading, detail = describe(media, hit.title)
+            if hit.generated:
+                detail = f"{detail} · Generated subtitles"
+            row = _HitRow(highlight(hit.text, query), heading, detail, format_clock(hit.start))
+            row.clicked.connect(lambda _=False, m=hit.media_id, t=hit.start: self._host.play_at(
+                m, max(0.0, t - self._host.somnium.dialogue_lead_in)))
+            self.first = self.first or row
+            self._hits.addWidget(row)
+            self._hits.addWidget(Rule())
+        notes = []
+        if not results.hits:
+            notes.append("No lines match." if results.indexed else
+                         "Dialogue is still being read from your library's subtitles. Try again in a little while.")
+        if results.broad:
+            notes.append("That matches a great many lines. Add another word to narrow it down.")
+        if results.hidden:
+            notes.append(f"{plural(results.hidden, 'line')} from later in unfinished titles "
+                         "hidden by spoiler protection.")
+        self.note.setText("\n".join(notes))
+        self.note.setVisible(bool(notes))
+        self.verticalScrollBar().setValue(0)
+
+    def play_first(self) -> None:
+        if self.first is not None:
+            self.first.click()
 
 
 class _TitleView(SmoothScrollArea):
@@ -724,10 +910,21 @@ class _TitleView(SmoothScrollArea):
         self.open.setObjectName("smQuiet")
         self.open.setCursor(Qt.CursorShape.PointingHandCursor)
         self.open.clicked.connect(lambda: self.media_id is not None and host.open_in_chrysa(self.media_id))
+        explorer = QPushButton("Scene Explorer")
+        explorer.setObjectName("smQuiet")
+        explorer.setCursor(Qt.CursorShape.PointingHandCursor)
+        explorer.clicked.connect(lambda: self.media_id is not None and page.open_scenes(self.media_id))
+        subtitles = QPushButton("Subtitles…")
+        subtitles.setObjectName("smQuiet")
+        subtitles.setCursor(Qt.CursorShape.PointingHandCursor)
+        subtitles.clicked.connect(lambda: self.media_id is not None and page.subtitle_menu(
+            self.media_id, subtitles.mapToGlobal(QPoint(0, subtitles.height()))))
         actions = QHBoxLayout()
         actions.setSpacing(12)
         actions.addWidget(self.play)
         actions.addWidget(self.open)
+        actions.addWidget(explorer)
+        actions.addWidget(subtitles)
         actions.addStretch(1)
         self.spoiler = QLabel()
         self.spoiler.setObjectName("smMeta")
@@ -755,6 +952,8 @@ class _TitleView(SmoothScrollArea):
         layout.addLayout(actions)
         layout.addSpacing(30)
         layout.addLayout(spoiler_row)
+        layout.addSpacing(12)
+        layout.addWidget(Rule())
         layout.addSpacing(12)
         layout.addWidget(self.sheet)
         layout.addStretch(1)
@@ -808,6 +1007,160 @@ class _TitleView(SmoothScrollArea):
         return True
 
 
+class _SceneView(SmoothScrollArea):
+    def __init__(self, host, page: SomniumPage) -> None:
+        super().__init__(page)
+        self._host = host
+        self.media_id: int | None = None
+        self.revealed = False
+        content = QWidget()
+        layout = QVBoxLayout(content)
+        layout.setContentsMargins(theme.SIDE_MARGIN + 16, 18, theme.SIDE_MARGIN + 16, 64)
+        layout.setSpacing(14)
+
+        self.back_button = QToolButton()
+        self.back_button.setObjectName("smBack")
+        self.back_button.setText("Back")
+        self.back_button.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+        self.back_button.setIcon(icons.icon("chevron-left", "#ffffff"))
+        self.back_button.clicked.connect(page.back)
+        layout.addWidget(self.back_button, 0, Qt.AlignmentFlag.AlignLeft)
+
+        self.title = QLabel()
+        self.title.setObjectName("smKicker")
+        self.title.setTextFormat(Qt.TextFormat.PlainText)
+        self.title.setFont(kicker_font())
+        layout.addWidget(self.title)
+        heading = QLabel("Scene Explorer")
+        heading.setObjectName("smTitle")
+        layout.addWidget(heading)
+
+        controls = QHBoxLayout()
+        self.shots = QCheckBox("Individual shots")
+        self.shots.toggled.connect(self._change_grouping)
+        controls.addWidget(self.shots)
+        self.note = QLabel()
+        self.note.setObjectName("smMeta")
+        self.note.setWordWrap(True)
+        controls.addWidget(self.note, 1)
+        self.reveal_button = QPushButton("Show Later Moments")
+        self.reveal_button.setObjectName("smQuiet")
+        self.reveal_button.clicked.connect(self._reveal)
+        controls.addWidget(self.reveal_button)
+        profile = QPushButton("Cinematic DNA…")
+        profile.setObjectName("smQuiet")
+        profile.clicked.connect(lambda: self.media_id is not None and host.show_cinematic_dna(self.media_id))
+        controls.addWidget(profile)
+        layout.addLayout(controls)
+        layout.addWidget(Rule())
+        self.sheet = ContactSheet(host.images, "scenes")
+        self.sheet.activated.connect(lambda payload: host.play_at(*payload))
+        self.sheet.menuRequested.connect(page.moment_menu)
+        layout.addWidget(self.sheet)
+        layout.addStretch(1)
+        self.setWidget(content)
+
+    def open(self, media_id: int, from_library: bool) -> bool:
+        self.media_id = media_id
+        self.revealed = False
+        self.back_button.setText("Back to Chrysa" if from_library else "Back")
+        self.verticalScrollBar().setValue(0)
+        return self.reload()
+
+    def _change_grouping(self) -> None:
+        self.verticalScrollBar().setValue(0)
+        self.reload()
+
+    def _reveal(self) -> None:
+        self.revealed = True
+        self.reload()
+
+    def reload(self) -> bool:
+        media = self._host.library.media(self.media_id) if self.media_id is not None else None
+        if media is None:
+            return False
+        self.title.setText(media.full_title)
+        individual = self.shots.isChecked()
+        groups, hidden = self._host.somnium.scenes_for(media, self.revealed, individual)
+        note = plural(len(groups), "shot" if individual else "visual sequence")
+        if hidden:
+            note += f" · {hidden} hidden by spoiler protection"
+        elif not groups:
+            note = "Shot boundaries will appear here once Somnium has analysed this video."
+        self.note.setText(note)
+        self.reveal_button.setVisible(bool(hidden))
+        self.shots.setEnabled(bool(groups or hidden))
+        self.sheet.set_entries([
+            SheetEntry(
+                group.frame.path if group.frame else None,
+                f"{format_clock(group.start)} – {format_clock(group.end)} · {group.end - group.start:.1f} s",
+                group.quote or (plural(group.shots, "shot") if not individual else ""),
+                (media.id, group.start),
+                tooltip=f"<p>{html.escape(group.quote)}</p>" if group.quote else "",
+            )
+            for group in groups
+        ])
+        return True
+
+
+class _VisualSearch(SmoothScrollArea):
+    def __init__(self, host, page: SomniumPage) -> None:
+        super().__init__(page)
+        content = QWidget()
+        layout = QVBoxLayout(content)
+        layout.setContentsMargins(theme.SIDE_MARGIN + 16, 8, theme.SIDE_MARGIN + 16, 64)
+        layout.setSpacing(14)
+        row = QHBoxLayout()
+        self.kind = SeasonBox(icon_colour=theme.SILVER)
+        self.kind.setAccessibleName("Media type")
+        for label, value in (("All media", ""), ("Movies", "movie"), ("Episodes", "episode"), ("Other videos", "other")):
+            self.kind.addItem(label, value)
+        self.watched = SeasonBox(icon_colour=theme.SILVER)
+        self.watched.setAccessibleName("Watch status")
+        for label, value in (("Any watch status", None), ("Watched", True), ("Unwatched", False)):
+            self.watched.addItem(label, value)
+        self.title_filter = QLineEdit()
+        self.title_filter.setObjectName("smSearch")
+        self.title_filter.setAccessibleName("Filter by title, series, season or year")
+        self.title_filter.setPlaceholderText("Title, series, season 2, year 2020…")
+        self.title_filter.setMaximumWidth(360)
+        self.title_filter.returnPressed.connect(page.submit_search)
+        for control in (self.kind, self.watched):
+            control.activated.connect(page.submit_search)
+            row.addWidget(control)
+        row.addWidget(self.title_filter, 1)
+        row.addStretch(1)
+        layout.addLayout(row)
+        layout.insertWidget(0, heading("Visual scene search", "smTitle"))
+        layout.addWidget(Rule())
+        self.note = QLabel()
+        self.note.setObjectName("smBody")
+        self.note.setTextFormat(Qt.TextFormat.PlainText)
+        self.note.setWordWrap(True)
+        self.settings = QPushButton("Somnium Settings")
+        self.settings.setObjectName("smQuiet")
+        self.settings.clicked.connect(host.show_somnium_settings)
+        layout.addWidget(self.note)
+        layout.addWidget(self.settings, 0, Qt.AlignmentFlag.AlignLeft)
+        self.sheet = ContactSheet(host.images, "titles")
+        self.sheet.activated.connect(lambda payload: host.play_at(*payload))
+        self.sheet.menuRequested.connect(page.moment_menu)
+        layout.addWidget(self.sheet)
+        layout.addStretch(1)
+        self.setWidget(content)
+
+    def show_results(self, matches, note: str, model_installed: bool) -> None:
+        self.settings.setVisible(not model_installed)
+        self.note.setText(note)
+        self.sheet.set_entries([
+            SheetEntry(hit.path, describe(media, media.title)[0],
+                       f"{describe(media, media.title)[1]} · {format_clock(hit.time)}",
+                       (media.id, hit.time))
+            for hit, media in matches
+        ])
+        self.verticalScrollBar().setValue(0)
+
+
 class SomniumPage(QWidget):
     """The destination: a stack of the state view, the overview and a title's sheet."""
 
@@ -819,21 +1172,64 @@ class SomniumPage(QWidget):
         # after a mouse click on the destination control (and Esc reaches the page's shortcut).
         self.setFocusPolicy(Qt.FocusPolicy.ClickFocus)
         self._dirty = True
+        self._scene_return: QWidget | None = None
+        self._scenes_from_library = False
+        self._visual_request: object | None = None
         self.views = QStackedWidget()
         self.state = _StateView(host, self)
         self.overview = _Overview(host, self)
         self.title_view = _TitleView(host, self)
-        for view in (self.state, self.overview, self.title_view):
+        self.dialogue_view = _DialogueView(host, self)
+        self.scene_view = _SceneView(host, self)
+        self.visual_view = _VisualSearch(host, self)
+        for view in (self.state, self.overview, self.title_view, self.dialogue_view, self.scene_view, self.visual_view):
             self.views.addWidget(view)
+        self.scope = SeasonBox(icon_colour=theme.SILVER)
+        self.scope.setMaximumWidth(145)
+        self.scope.setAccessibleName("Somnium search scope")
+        self.scope.addItems(["Dialogue", "Scenes"])
+        self.scope.activated.connect(self._scope_changed)
+        self.search = QLineEdit()
+        self.search.setObjectName("smSearch")
+        self.search.setPlaceholderText("Search dialogue")
+        self.search.setClearButtonEnabled(True)
+        self.search.setMaximumWidth(460)
+        self._search_timer = QTimer(self)
+        self._search_timer.setSingleShot(True)
+        self._search_timer.setInterval(140)
+        self._search_timer.timeout.connect(self._run_search)
+        self.search.textChanged.connect(self._query_changed)
+        self.search.returnPressed.connect(self.submit_search)
+        bar = QHBoxLayout()
+        bar.setContentsMargins(theme.EDITORIAL_GUTTER, 20, theme.EDITORIAL_GUTTER, 15)
+        bar.setSpacing(16)
+        bar.addWidget(heading("Cinematic Atelier", "smTitle"), 1, Qt.AlignmentFlag.AlignLeft)
+        bar.addWidget(self.scope)
+        bar.addWidget(self.search, 1)
+        analysis = QToolButton()
+        analysis.setIcon(icons.icon("settings", theme.SILVER))
+        analysis.setIconSize(QSize(19, 19))
+        analysis.setToolTip("Analysis settings")
+        analysis.setAccessibleName("Analysis settings")
+        analysis.clicked.connect(host.show_somnium_settings)
+        bar.addWidget(analysis)
+        self.bar = QWidget()
+        self.bar.setLayout(bar)
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(0)
+        layout.addWidget(self.bar)
+        layout.addWidget(Rule())
         layout.addWidget(self.views)
+        self.views.currentChanged.connect(self._sync_bar)
+        self._sync_bar()
         self._reload_timer = QTimer(self)
         self._reload_timer.setSingleShot(True)
         self._reload_timer.setInterval(500)  # new frames arrive in bursts; refresh at most twice a second
         self._reload_timer.timeout.connect(self._reload_if_shown)
         host.somnium.statusChanged.connect(self._on_status)
-        host.somnium.framesChanged.connect(lambda _media_id: self.mark_dirty())
+        host.somnium.framesChanged.connect(self._analysis_changed)
+        host.somnium.sceneSearchFinished.connect(self._visual_finished)
         for sequence in ("Escape", "Alt+Left"):
             shortcut = QShortcut(QKeySequence(sequence), self)
             shortcut.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
@@ -857,6 +1253,12 @@ class SomniumPage(QWidget):
         if self.isVisible() and not self._reload_timer.isActive():
             self._reload_timer.start()
 
+    def _analysis_changed(self, media_id: int) -> None:
+        if media_id == -1 and self.views.currentWidget() is self.visual_view:
+            self._cancel_visual()
+            self.visual_view.show_results([], "Press Enter to refresh the results.", self._host.somnium.clip_installed)
+        self.mark_dirty()
+
     def _reload_if_shown(self) -> None:
         if self.isVisible():
             self.reload()  # otherwise it stays dirty and reloads when shown
@@ -871,6 +1273,9 @@ class SomniumPage(QWidget):
 
     def hideEvent(self, event) -> None:
         self._reload_timer.stop()
+        if self._visual_request is not None:
+            self._cancel_visual()
+            self.visual_view.show_results([], "Press Enter to search again.", self._host.somnium.clip_installed)
         super().hideEvent(event)
 
     def _on_status(self, status) -> None:
@@ -885,6 +1290,8 @@ class SomniumPage(QWidget):
         counts = library.counts()
         has_media = any(counts.get(k, 0) for k in ("movie", "episode", "other"))
         studied = service.studied(12) if status.state != "off" else []
+        if self.views.currentWidget() is self.scene_view and status.state != "off" and self.scene_view.reload():
+            return
         if self.views.currentWidget() is self.title_view and studied and self.title_view.reload():
             pass  # stay where the viewer is
         elif status.state == "off":
@@ -909,7 +1316,7 @@ class SomniumPage(QWidget):
             self.views.setCurrentWidget(self.state)
         else:
             self._fill_overview(studied)
-            if self.views.currentWidget() is not self.title_view:
+            if self.views.currentWidget() not in (self.title_view, self.dialogue_view, self.visual_view):
                 self.views.setCurrentWidget(self.overview)
         self._apply_status(status)
 
@@ -1004,7 +1411,7 @@ class SomniumPage(QWidget):
                 moments.append(SheetEntry(frame.path, heading, "  ·  ".join(p for p in (detail, format_clock(frame.time)) if p),
                                           (media.id, frame.time), frame.palette))
         self.overview.hero.set_slides(slides)
-        self.overview.hero.setVisible(bool(slides))
+        self.overview.reference.setVisible(bool(slides))
 
         titles: list[SheetEntry] = []
         for entry in studied[:8]:
@@ -1026,28 +1433,167 @@ class SomniumPage(QWidget):
         for widget in (self.overview.moments_label, self.overview.moments_hint, self.overview.moments):
             widget.setVisible(bool(moments))
 
+    # ---- local search
+    def focus_search(self) -> None:
+        if not self.search.isVisible() and self.views.currentWidget() is not self.state:
+            self.views.setCurrentWidget(self.overview)
+        if self.search.isVisible():
+            self.search.setFocus()
+            self.search.selectAll()
+
+    def _sync_bar(self, _index: int = 0) -> None:
+        shown = self.views.currentWidget() in (self.overview, self.dialogue_view, self.visual_view)
+        self.scope.setVisible(shown)
+        self.search.setVisible(shown)
+
+    def _scope_changed(self) -> None:
+        self._search_timer.stop()
+        self._cancel_visual()
+        self.search.clear()
+        if self.scope.currentIndex():
+            self.search.setPlaceholderText("Describe a scene")
+            self.visual_view.show_results([], "Describe a scene, then press Enter.",
+                                          self._host.somnium.clip_installed)
+            self.views.setCurrentWidget(self.visual_view)
+        else:
+            self.search.setPlaceholderText("Search dialogue")
+            self.views.setCurrentWidget(self.overview)
+        self.search.setFocus()
+
+    def _query_changed(self) -> None:
+        if self.scope.currentIndex():
+            if self._visual_request is not None:
+                self._cancel_visual()
+                self.visual_view.show_results([], "Press Enter to search.", self._host.somnium.clip_installed)
+        else:
+            self._search_timer.start()
+
+    def submit_search(self) -> None:
+        if not self.scope.currentIndex():
+            self.dialogue_view.play_first()
+            return
+        text = self.search.text().strip()
+        if not text:
+            self._scope_changed()
+            return
+        service = self._host.somnium
+        self._cancel_visual()
+        ready = service.clip_installed
+        message = "Searching indexed frames…" if ready else "Install the local CLIP model to search scenes."
+        self.visual_view.show_results([], message, ready)
+        self.views.setCurrentWidget(self.visual_view)
+        if ready:
+            view = self.visual_view
+            self._visual_request = service.search_scenes(text, view.kind.currentData(), view.watched.currentData(),
+                                                         view.title_filter.text())
+
+    def _cancel_visual(self) -> None:
+        self._visual_request = None
+        self._host.somnium.cancel_scene_search()
+
+    def _visual_finished(self, request, matches, error: str) -> None:
+        if request is not self._visual_request:
+            return
+        self._visual_request = None
+        note = error or (plural(len(matches), "matching moment") if matches else "No matching indexed frames.")
+        self.visual_view.show_results(matches, note, self._host.somnium.clip_installed)
+
+    def _run_search(self) -> None:
+        text = self.search.text().strip()
+        if not text:
+            if self.views.currentWidget() is self.dialogue_view:
+                self.views.setCurrentWidget(self.overview)
+                self.reload()
+            return
+        self.dialogue_view.show_results(self.search.text(), self._host.somnium.search_dialogue(text))
+        self.views.setCurrentWidget(self.dialogue_view)
+
     # ---- navigation inside Somnium
     def open_title(self, media_id: int) -> None:
         if self.title_view.open_title(media_id):
             self.views.setCurrentWidget(self.title_view)
 
+    def open_scenes(self, media_id: int, from_library: bool = False) -> None:
+        if self.scene_view.open(media_id, from_library):
+            if self.views.currentWidget() is not self.scene_view:
+                self._scene_return = self.views.currentWidget()
+            self._scenes_from_library = from_library
+            self.views.setCurrentWidget(self.scene_view)
+
     def back(self) -> None:
-        if self.views.currentWidget() is self.title_view:
+        if self.views.currentWidget() is self.scene_view:
+            self.views.setCurrentWidget(self._scene_return or self.overview)
+            if self._scenes_from_library:
+                self._host.show_destination("chrysa")
+            else:
+                self.reload()
+        elif self.views.currentWidget() in (self.dialogue_view, self.visual_view):
+            self._cancel_visual()
+            self.search.clear()
+            self.views.setCurrentWidget(self.overview)
+            self.reload()
+        elif self.views.currentWidget() is self.title_view:
             self.views.setCurrentWidget(self.overview)
             self.reload()
 
     def title_menu(self, media_id: int, position: QPoint) -> None:
         menu = QMenu(self)
         menu.addAction("Show Frames").triggered.connect(lambda: self.open_title(media_id))
+        menu.addAction("Scene Explorer").triggered.connect(lambda: self.open_scenes(media_id))
+        menu.addAction("Cinematic DNA…").triggered.connect(lambda: self._host.show_cinematic_dna(media_id))
+        if self._host.somnium.previews_enabled:
+            menu.addAction("Preview…").triggered.connect(lambda: self._host.preview_title(media_id))
+        menu.addAction("Subtitles…").triggered.connect(lambda: self.subtitle_menu(media_id, position))
         menu.addAction("Open in Chrysa").triggered.connect(lambda: self._host.open_in_chrysa(media_id))
         menu.addSeparator()
         menu.addAction("Analyse Again").triggered.connect(lambda: self._host.somnium.reanalyse(media_id))
         menu.exec(position)
 
+    def subtitle_menu(self, media_id: int, position: QPoint) -> None:
+        service = self._host.somnium
+        state, details = service.store.transcription_status(media_id) if service.store is not None else ("", {})
+        menu = QMenu(self)
+        if generated := service.generated_subtitle(media_id):
+            menu.addAction("Export Generated Subtitles…").triggered.connect(lambda: self._export_subtitles(generated.path))
+        elif state in ("queued", "running"):
+            status = service.status()
+            text = ("Transcribing…" if status.current_media_id == media_id and status.progress is None else
+                    f"Transcribing · {status.progress:.0%}" if status.current_media_id == media_id else "Transcription queued")
+            menu.addAction(text).setEnabled(False)
+            menu.addAction("Cancel Transcription").triggered.connect(lambda: service.cancel_transcription(media_id))
+        else:
+            if state == "done":
+                menu.addAction("No generated speech was saved").setEnabled(False)
+            elif details.get("error"):
+                menu.addAction("The previous transcription could not finish").setEnabled(False)
+            if service.whisper_installed:
+                menu.addAction("Generate Subtitles Locally").triggered.connect(lambda: QMessageBox.information(
+                    self, "Local Transcription", service.request_transcription(media_id)))
+            else:
+                menu.addAction("Install Whisper in Somnium Settings…").triggered.connect(self._host.show_somnium_settings)
+        menu.exec(position)
+
+    def _export_subtitles(self, source: str) -> None:
+        destination, selected = QFileDialog.getSaveFileName(
+            self, "Export Generated Subtitles", "somnium-generated.srt", "SubRip (*.srt);;WebVTT (*.vtt)",
+        )
+        if not destination:
+            return
+        try:
+            target = Path(destination)
+            if not target.suffix:
+                target = target.with_suffix(".vtt" if selected.startswith("WebVTT") else ".srt")
+            cues = dialogue.parse(Path(source).read_bytes())
+            target.write_text(transcription.subtitle_text(cues, target.suffix.lower() == ".vtt"), encoding="utf-8")
+        except OSError as exc:
+            QMessageBox.warning(self, "Could Not Export Subtitles", str(exc))
+
     def moment_menu(self, payload, position: QPoint) -> None:
         media_id, seconds = payload
         menu = QMenu(self)
         menu.addAction(f"Play from {format_clock(seconds)}").triggered.connect(lambda: self._host.play_at(media_id, seconds))
+        menu.addAction("Save Favourite Moment…").triggered.connect(
+            lambda: self._host.save_favourite_moment(media_id, seconds))
         menu.addAction("Show All Frames of This Title").triggered.connect(lambda: self.open_title(media_id))
         menu.addAction("Open in Chrysa").triggered.connect(lambda: self._host.open_in_chrysa(media_id))
         menu.exec(position)

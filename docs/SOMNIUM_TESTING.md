@@ -26,6 +26,12 @@ fingerprint-parity test skip themselves when the worker is not built or ffmpeg/l
 
 See `SOMNIUM_PERFORMANCE.md` for measurements and `progress.md` for the latest full-suite run.
 
+The expansion adds integration tests for timeline image timestamps and checkpoint resume, native audio
+levels, Scene Explorer navigation and spoiler filtering, visual embedding rank and deduplication,
+transcription timing and cancellation checkpoints, cinematic similarity evidence, favourite and preference
+retention, recap corroboration, and recovery of post-credits scenes. Model weights are optional and the
+regression suite does not download them. Real-model measurements were made in a scratch environment.
+
 ## What tests do not prove
 
 * **Visual quality.** It was checked by rendering the real window offscreen at 1920×1048 against a copy
