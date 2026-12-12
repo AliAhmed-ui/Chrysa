@@ -545,17 +545,26 @@ desktop_quote() {  # quote one Exec= argument per the Desktop Entry Specificatio
     printf '"%s"' "$value"
 }
 
-make_windows_shortcut() {  # $1 = .lnk path; starts Chrysa without a console window
+WINDOWS_ICON="$APP_DIR/assets/chrysa.ico"
+
+make_windows_shortcut() {  # $1 = .lnk path; starts Chrysa without a console window, with Chrysa's icon
     local shortcut="$1" pythonw
     pythonw="$(cygpath -w "$VENV_BIN/pythonw.exe")"
-    powershell.exe -NoProfile -Command "\$s = (New-Object -ComObject WScript.Shell).CreateShortcut('$(cygpath -w "$shortcut")'); \$s.TargetPath = '$pythonw'; \$s.Arguments = '-m chrysa'; \$s.WorkingDirectory = '$(cygpath -w "$APP_DIR")'; \$s.Description = 'Offline media center'; \$s.Save()" \
+    powershell.exe -NoProfile -Command "\$s = (New-Object -ComObject WScript.Shell).CreateShortcut('$(cygpath -w "$shortcut")'); \$s.TargetPath = '$pythonw'; \$s.Arguments = '-m chrysa'; \$s.WorkingDirectory = '$(cygpath -w "$APP_DIR")'; \$s.IconLocation = '$(cygpath -w "$WINDOWS_ICON"),0'; \$s.Description = 'Offline media center'; \$s.Save()" \
         >/dev/null 2>&1
 }
 
-install_windows_shortcut() {  # Start menu entry
-    local shortcut="$APPDATA/Microsoft/Windows/Start Menu/Programs/$APP_NAME.lnk"
-    [[ -f "$shortcut" ]] && return 0
-    make_windows_shortcut "$shortcut" && log "Added $APP_NAME to the Start menu." || true
+shortcut_is_current() {  # $1 = shortcut file: it exists and is newer than the icon it shows
+    [[ -f "$1" ]] && { [[ ! -f "$WINDOWS_ICON" ]] || [[ "$1" -nt "$WINDOWS_ICON" ]]; }
+}
+
+install_windows_shortcut() {  # Start menu entry; rewritten when the icon changes (an update can bring a new one)
+    local shortcut="$APPDATA/Microsoft/Windows/Start Menu/Programs/$APP_NAME.lnk" existed=0
+    shortcut_is_current "$shortcut" && return 0
+    [[ -f "$shortcut" ]] && existed=1
+    if make_windows_shortcut "$shortcut"; then
+        (( existed )) && log "Updated the $APP_NAME Start menu shortcut." || log "Added $APP_NAME to the Start menu."
+    fi
 }
 
 desktop_dir() {
@@ -594,11 +603,25 @@ set_desktop_shortcut() {  # $1 = yes|no
     fi
 }
 
+# A desktop shortcut made earlier is refreshed when what it copies (icon or launcher entry) has changed.
+refresh_desktop_shortcut() {
+    local target dir
+    [[ "$(cat "$DATA_DIR/.desktop-shortcut" 2>/dev/null || true)" == yes ]] || return 0
+    dir="$(desktop_dir)"
+    if (( IS_WINDOWS )); then
+        target="$dir/$APP_NAME.lnk"
+        shortcut_is_current "$target" || set_desktop_shortcut yes || true
+    elif [[ "$(uname -s)" != Darwin ]]; then
+        target="$dir/$APP_NAME.desktop"
+        [[ -f "$target" ]] && cmp -s "$DESKTOP_FILE" "$target" || set_desktop_shortcut yes || true
+    fi
+}
+
 # Ask once (the answer is remembered; --ask-shortcut asks again). Needs a terminal.
 ask_desktop_shortcut() {
     local answer="" file="$DATA_DIR/.desktop-shortcut"
+    if (( ! ASK_SHORTCUT )) && [[ -f "$file" ]]; then refresh_desktop_shortcut; return 0; fi
     (( INTERACTIVE )) || return 0
-    if (( ! ASK_SHORTCUT )) && [[ -f "$file" ]]; then return 0; fi
     while [[ "${answer,,}" != y* && "${answer,,}" != n* ]]; do
         read -r -p "[chrysa] Create a desktop shortcut for $APP_NAME? [y/n] " answer || return 0
     done
@@ -644,6 +667,10 @@ DESKTOP
         fi
     fi
     if (( changed )); then
+        # A new icon under the same file name: touching the entry makes the launcher and dock reload it.
+        touch "$DESKTOP_FILE"
+        command -v update-desktop-database >/dev/null 2>&1 \
+            && update-desktop-database -q "$(dirname "$DESKTOP_FILE")" >/dev/null 2>&1 || true
         log "Registered $APP_NAME in the application launcher ($DESKTOP_FILE)."
     fi
 }

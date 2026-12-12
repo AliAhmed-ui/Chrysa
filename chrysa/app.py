@@ -102,6 +102,11 @@ def run_gui(args) -> int:
     heartbeat.start(300)
 
     window.show()
+    if sys.platform == "win32":  # an update may have brought a new icon; the Start menu shortcut bypasses run.sh
+        import threading
+
+        from . import shortcuts
+        threading.Thread(target=shortcuts.refresh_icons, name="chrysa-shortcuts", daemon=True).start()
     QTimer.singleShot(0, window.ask_log_location_if_needed)
     code = app.exec()
     server.close()
