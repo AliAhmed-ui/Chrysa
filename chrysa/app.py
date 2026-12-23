@@ -84,11 +84,16 @@ def run_gui(args) -> int:
     server = QLocalServer(app)
     server.setSocketOptions(QLocalServer.SocketOption.UserAccessOption)
 
+    from .bridge import Bridge, serve_connection
+    bridge = Bridge(library, window=window)
+
     def on_connection() -> None:
+        # A second launch writes "raise"; JARVIS writes one JSON request (bridge.py, contract v1).
         connection = server.nextPendingConnection()
-        if connection is not None:
-            connection.disconnectFromServer()
-        window.bring_to_front()
+        if connection is None:
+            window.bring_to_front()
+            return
+        serve_connection(connection, bridge, window.bring_to_front)
 
     server.newConnection.connect(on_connection)
     server.listen(server_name)

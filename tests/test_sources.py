@@ -8,12 +8,13 @@ import json
 import os
 import socket
 import tempfile
+import threading
 import unittest
 import urllib.error
 from pathlib import Path
 from unittest import mock
 
-from chrysa import bd, search, sources
+from chrysa import bd, doh, search, sources, unblock
 from chrysa.database import Database
 from chrysa.history import History
 
@@ -133,6 +134,11 @@ class Parsers(unittest.TestCase):
 
 
 class Failures(unittest.TestCase):
+    def setUp(self):
+        patcher = mock.patch.object(bd, "rescue", None)  # these exercise the plain urllib path alone
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
     def test_error_kinds(self):
         cases = [
             (urllib.error.URLError(socket.gaierror(-3, "Temporary failure in name resolution")), bd.OFFLINE),
@@ -423,6 +429,244 @@ class SearchIsolation(unittest.TestCase):
         with self.assertRaises(search.SearchError):
             search.search("sintel")
         self.assertEqual(len(search.search("sintel")), 1)
+
+
+def _response(body):
+    class Response:
+        headers = {}
+
+        def read(self):
+            return body
+
+        def geturl(self):
+            return "https://x"
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+    return Response()
+
+
+class Unblock(unittest.TestCase):
+    """yt-dlp's routes for what plain urllib cannot reach; yt-dlp itself is replaced by a recorder."""
+
+    def make(self, proxy="", browser="", impersonation=True, tor_installed=False, tor_route="", targets=("",),
+             detected=""):
+        self.tor = {"route": tor_route, "started": threading.Event()}
+        self.worked = []
+        rescue = unblock.Rescue(lambda: (proxy, browser), impersonation=lambda: impersonation,
+                                tor_installed=lambda: tor_installed, tor_running=lambda: self.tor["route"],
+                                start_tor=lambda: self.tor["started"].set() or "socks5h://127.0.0.1:1",
+                                targets=lambda: list(targets), target_worked=self.worked.append,
+                                detect_browser=lambda: detected)
+        self.opened = []
+        self.answers = {}  # step-ish key -> text or exception
+
+        def fake_open(url, accept, timeout, params):
+            key = ("cookies:" + params["cookiesfrombrowser"][0] if params.get("cookiesfrombrowser")
+                   else "proxy:" + params["proxy"] if params.get("proxy")
+                   else "impersonate" + (":" + params["impersonate"] if params["impersonate"] else "")
+                   if "impersonate" in params else "plain")
+            self.opened.append(key)
+            answer = self.answers.get(key, bd.SourceError(bd.BLOCKED, "anti-bot challenge page"))
+            if isinstance(answer, BaseException):
+                raise answer
+            return answer
+        rescue._open = fake_open
+        patcher = mock.patch.object(bd, "rescue", rescue)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        return rescue
+
+    def test_what_each_failure_needs(self):
+        cases = [
+            (bd.SourceError(bd.BLOCKED, "anti-bot challenge page"), "blocked"),
+            (urllib.error.HTTPError("u", 403, "", {}, None), "blocked"),
+            (urllib.error.HTTPError("u", 429, "", {}, None), ""),  # rate limited: no route fixes that
+            (urllib.error.URLError(socket.gaierror(-2, "Name or service not known")), "unreachable"),
+            (ConnectionResetError(104, "Connection reset by peer"), "unreachable"),
+            (urllib.error.URLError(ConnectionRefusedError()), ""),
+            (socket.timeout(), ""),
+            (urllib.error.HTTPError("u", 404, "", {}, None), ""),
+        ]
+        for error, expected in cases:
+            with self.subTest(error=error):
+                self.assertEqual(unblock.wants_route(error), expected)
+
+    def test_challenge_is_retried_with_impersonation_and_the_host_remembered(self):
+        self.make()
+        self.answers["impersonate"] = "<html>results</html>"
+        with mock.patch("urllib.request.urlopen", return_value=_response(b"<title>Just a moment...</title>")) as plain:
+            self.assertEqual(bd.get("https://mirror.example/search/x"), "<html>results</html>")
+            self.assertEqual(bd.get("https://mirror.example/torrent/1"), "<html>results</html>")
+        self.assertEqual(plain.call_count, 1)  # the second page went straight to the route that worked
+        self.assertEqual(self.opened, ["impersonate", "impersonate"])
+
+    def test_blocked_tries_cookies_then_proxy_and_reports_what_it_tried(self):
+        self.make(proxy="socks5h://p:1080", browser="firefox")
+        with mock.patch("urllib.request.urlopen", return_value=_response(b"<title>Just a moment...</title>")), \
+                self.assertRaises(bd.SourceError) as caught:
+            bd.get("https://mirror.example/q")
+        self.assertEqual(self.opened, ["impersonate", "cookies:firefox", "proxy:socks5h://p:1080"])
+        self.assertEqual(caught.exception.status, bd.BLOCKED)
+        self.assertIn("also tried browser access, browser cookies, your proxy", caught.exception.detail)
+        self.assertFalse(bd.rescue.remembers("https://mirror.example/q"))
+
+    def test_cookies_alone_get_through(self):
+        self.make(browser="chrome")
+        self.answers["cookies:chrome"] = "<html>ok</html>"
+        with mock.patch("urllib.request.urlopen", side_effect=urllib.error.HTTPError("u", 403, "", {}, None)):
+            self.assertEqual(bd.get("https://m.example/q"), "<html>ok</html>")
+        self.assertEqual(self.opened, ["impersonate", "cookies:chrome"])
+
+    def test_the_browser_used_last_is_found_without_a_setting(self):
+        self.make(detected="firefox")
+        self.answers["cookies:firefox"] = "<html>ok</html>"
+        with mock.patch("urllib.request.urlopen", side_effect=urllib.error.HTTPError("u", 403, "", {}, None)):
+            self.assertEqual(bd.get("https://m.example/q"), "<html>ok</html>")
+        self.assertEqual(self.opened, ["impersonate", "cookies:firefox"])
+
+    def test_fingerprints_rotate_and_the_one_that_worked_is_kept(self):
+        self.make(targets=("", "chrome-116", "safari-18.0"))
+        self.answers["impersonate"] = bd.SourceError(bd.TIMEOUT, "no answer in time")  # a filter drops the newest
+        self.answers["impersonate:chrome-116"] = "<html>ok</html>"
+        with mock.patch("urllib.request.urlopen", return_value=_response(b"<title>Just a moment...</title>")):
+            self.assertEqual(bd.get("https://m.example/q"), "<html>ok</html>")
+            self.assertEqual(bd.get("https://m.example/next"), "<html>ok</html>")
+        self.assertEqual(self.opened, ["impersonate", "impersonate:chrome-116", "impersonate:chrome-116"])
+        self.assertEqual(self.worked, ["chrome-116"])
+
+    def test_nothing_to_offer_keeps_the_original_failure(self):
+        self.make(impersonation=False)
+        with mock.patch("urllib.request.urlopen", side_effect=urllib.error.HTTPError("u", 403, "", {}, None)), \
+                self.assertRaises(urllib.error.HTTPError):
+            bd.get("https://m.example/q")
+        self.assertEqual(self.opened, [])
+
+    def test_rate_limits_are_not_rescued(self):
+        self.make(proxy="http://p:3128", browser="firefox")
+        with mock.patch("urllib.request.urlopen", side_effect=urllib.error.HTTPError("u", 429, "", {}, None)), \
+                self.assertRaises(urllib.error.HTTPError):
+            bd.get("https://m.example/q", retries=0)
+        self.assertEqual(self.opened, [])
+
+    def test_blocked_name_starts_tor_in_the_background_and_the_next_search_uses_it(self):
+        self.make(tor_installed=True)
+        dns = urllib.error.URLError(socket.gaierror(-2, "Name or service not known"))
+        with mock.patch("urllib.request.urlopen", side_effect=dns), self.assertRaises(urllib.error.URLError):
+            bd.get("https://blocked.example/q", retries=0)
+        self.assertTrue(self.tor["started"].wait(2))  # the search did not wait for it
+        self.assertEqual(self.opened, [])
+        self.tor["route"] = "socks5h://127.0.0.1:9"
+        self.answers["proxy:socks5h://127.0.0.1:9"] = "<html>via tor</html>"
+        with mock.patch("urllib.request.urlopen", side_effect=dns):
+            self.assertEqual(bd.get("https://blocked.example/q", retries=0), "<html>via tor</html>")
+
+    def test_blocked_name_uses_the_users_proxy_first(self):
+        self.make(proxy="http://p:3128", tor_installed=True, tor_route="socks5h://127.0.0.1:9")
+        self.answers["proxy:http://p:3128"] = "<html>via proxy</html>"
+        with mock.patch("urllib.request.urlopen", side_effect=urllib.error.URLError(socket.gaierror(-2, "x"))):
+            self.assertEqual(bd.get("https://blocked.example/q", retries=0), "<html>via proxy</html>")
+        self.assertEqual(self.opened, ["proxy:http://p:3128"])
+
+    def test_a_remembered_route_that_stops_working_falls_back_to_direct(self):
+        rescue = self.make()
+        self.answers["impersonate"] = "<html>first</html>"
+        with mock.patch("urllib.request.urlopen", return_value=_response(b"<title>Just a moment...</title>")):
+            bd.get("https://m.example/a")
+        self.answers["impersonate"] = bd.SourceError(bd.OFFLINE, "gone")
+        with mock.patch("urllib.request.urlopen", return_value=_response(b"<html>direct again</html>")):
+            self.assertEqual(bd.get("https://m.example/b"), "<html>direct again</html>")
+        self.assertFalse(rescue.remembers("https://m.example/b"))
+
+    def test_timeouts_are_left_alone(self):
+        self.make(proxy="http://p:3128")
+        with mock.patch("urllib.request.urlopen", side_effect=socket.timeout()), self.assertRaises(socket.timeout):
+            bd.get("https://m.example/q", retries=0)
+        self.assertEqual(self.opened, [])
+
+    def test_impersonated_requests_send_no_user_agent_of_ours(self):
+        rescue = unblock.Rescue(impersonation=lambda: True)
+        with mock.patch.object(rescue, "_ydl") as ydl:
+            ydl.return_value.urlopen.return_value.__enter__.return_value.read.return_value = b"<html>ok</html>"
+            ydl.return_value.urlopen.return_value.__enter__.return_value.url = "https://m.example/q"
+            self.assertEqual(rescue._open("https://m.example/q", "application/json", 5, {"impersonate": ""}),
+                             "<html>ok</html>")
+        request = ydl.return_value.urlopen.call_args[0][0]
+        self.assertNotIn("User-Agent", request.headers)
+        self.assertEqual(request.headers["Accept"], "application/json")
+
+
+class DnsOverHttps(unittest.TestCase):
+    """Names the local resolver refuses are answered over HTTPS; everything else is untouched."""
+
+    def setUp(self):
+        self.addCleanup(doh.uninstall)
+        self.asked = []
+
+        def fake_query(resolver, host):
+            self.asked.append((resolver, host))
+            if host == "gone.example":
+                return {"Status": 3}
+            return {"Status": 0, "Answer": [{"type": 5, "data": "alias.example."},
+                                            {"type": 1, "data": "93.184.216.34", "TTL": 300}]}
+        patcher = mock.patch.object(doh, "_query", fake_query)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def real(self, blocked):
+        def getaddrinfo(host, port, family=0, type=0, proto=0, flags=0):
+            if host in blocked:
+                raise socket.gaierror(-2, "Name or service not known")
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (host if host[0].isdigit() else "10.0.0.1", port))]
+        return mock.patch.object(doh, "_real_getaddrinfo", getaddrinfo)
+
+    def test_only_failed_names_go_to_doh_and_answers_are_cached(self):
+        with self.real({"blocked.example", "gone.example"}):
+            self.assertEqual(doh.getaddrinfo("open.example", 443)[0][4][0], "10.0.0.1")
+            self.assertEqual(self.asked, [])
+            self.assertEqual(doh.getaddrinfo("blocked.example", 443)[0][4], ("93.184.216.34", 443))
+            doh.getaddrinfo("blocked.example", 80)
+            self.assertEqual(len(self.asked), 1)  # cached for its TTL
+            self.assertEqual(doh.pinned("blocked.example"), ["93.184.216.34"])
+            self.assertEqual(doh.pinned("open.example"), [])
+            with self.assertRaises(socket.gaierror):
+                doh.getaddrinfo("gone.example", 443)  # a name that exists nowhere still fails
+            for host in ("localhost", "printer.local", "10.1.2.3"):
+                with self.subTest(host=host), self.assertRaises(socket.gaierror):
+                    with self.real({host}):
+                        doh.getaddrinfo(host, 443)
+
+    def test_a_resolver_that_is_down_is_skipped(self):
+        answers = iter([OSError("reset"), {"Status": 0, "Answer": [{"type": 1, "data": "1.2.3.4", "TTL": 60}]}])
+
+        def flaky(resolver, host):
+            answer = next(answers)
+            if isinstance(answer, Exception):
+                raise answer
+            return answer
+        self.assertEqual(doh.lookup("x.example", fetch=flaky), ["1.2.3.4"])
+
+    def test_install_reaches_urllib_and_curl(self):
+        try:
+            from curl_cffi import requests as curl_requests
+            from curl_cffi.const import CurlOpt
+        except ImportError:
+            self.skipTest("curl_cffi is not installed")
+        calls = []
+        with mock.patch.object(curl_requests.Session, "request", lambda self, method, url, **kw: calls.append(url)):
+            doh.install()
+            self.assertIs(socket.getaddrinfo, doh.getaddrinfo)
+            session = mock.MagicMock()
+            with self.real({"blocked.example"}):
+                curl_requests.Session.request(session, "GET", "https://blocked.example/q")
+                curl_requests.Session.request(session, "GET", "https://open.example/q")
+            session.curl.setopt.assert_called_once_with(CurlOpt.RESOLVE, ["blocked.example:443:93.184.216.34"])
+            self.assertEqual(calls, ["https://blocked.example/q", "https://open.example/q"])
+            doh.uninstall()
+            self.assertIsNot(socket.getaddrinfo, doh.getaddrinfo)
 
 
 @unittest.skipUnless(os.environ.get("CHRYSA_LIVE") == "1", "set CHRYSA_LIVE=1 to check the real sources")

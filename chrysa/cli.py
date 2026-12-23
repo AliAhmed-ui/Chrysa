@@ -31,14 +31,18 @@ def build_parser() -> argparse.ArgumentParser:
     headless.add_argument("--scan", action="store_true", help="rescan the library folders and exit")
     headless.add_argument("--list", action="store_true", help="print the library and exit")
     headless.add_argument("--thumbnails", action="store_true", help="generate all missing thumbnails and exit")
+    headless.add_argument("--bridge", metavar="JSON", help="answer one read-only local bridge request and exit")
     return parser
 
 
 def is_headless(args: argparse.Namespace) -> bool:
-    return args.scan or args.list or args.thumbnails
+    return args.scan or args.list or args.thumbnails or bool(args.bridge)
 
 
 def run(args: argparse.Namespace) -> int:
+    if args.bridge:
+        from .bridge import headless
+        return headless(args.bridge)
     library = Library.open(get_paths())
     library.ensure_default_folder()
     for folder in args.add_folder:

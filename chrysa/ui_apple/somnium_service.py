@@ -77,6 +77,7 @@ class SomniumService(QObject):
         self._install_cancel: threading.Event | None = None
         self._query_cancel: threading.Event | None = None
         self._sceneResult.connect(self._finish_scene_search)
+        self.playing = False
         try:
             self.store = SomniumStore(library.paths.data_dir / "somnium.db", library.paths.data_dir / "somnium" / "frames")
         except Exception as error:  # a damaged or newer database: Somnium sits out, everything else goes on
@@ -343,8 +344,38 @@ class SomniumService(QObject):
         return refs
 
     def set_playing(self, playing: bool) -> None:
+        self.playing = playing
         if self.engine is not None:
             self.engine.set_playing(playing)
+
+    # ------------------------------------------------------------ poster studio
+
+    def poster_hints(self, media_id: int):
+        """What Somnium already knows about a title, for Poster Studio (every part may be empty)."""
+        import numpy as np
+
+        from ..somnium import clip, poster_studio
+
+        hints = poster_studio.Hints()
+        if self.store is None:
+            return hints
+        try:
+            hints.shots = self.store.shots_for(media_id)
+            hints.timeline = [f for f in self.store.timeline_for(media_id) if os.path.isfile(f.path)]
+            hints.frames = [f for f in self.store.frames_for(media_id) if os.path.isfile(f.path)]
+            hints.embeddings = [(t, np.frombuffer(v, "<f2").astype(np.float32))
+                                for t, v in self.store.embeddings_for(media_id, clip.VERSION)
+                                if len(v) == clip.DIMENSIONS * 2]
+            item = self.store.item(media_id)
+            if item is not None and item.asset_id is not None:
+                summary = self.store.stage_summary(item.asset_id, cinema.STAGE)
+                hints.profile = {} if "error" in summary else summary
+        except Exception as error:  # a damaged index only costs the hints, never the posters
+            log.warning("[SOMNIUM] Poster hints unavailable: %s", error)
+        if self.clip_installed:
+            hints.judge = poster_studio.SemanticJudge(self.model_path,
+                                                      self.library.paths.data_dir / "somnium" / "poster-scratch")
+        return hints
 
     def reanalyse(self, media_id: int | None = None) -> None:
         if self.engine is not None:

@@ -38,7 +38,7 @@ import xml.etree.ElementTree as ET
 
 UA = "torlink (+https://www.npmjs.com/package/torlnk)"  # same UA the repo sends
 BROWSER_UA = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36"
-TIMEOUT = 15
+FETCH_TIMEOUT = 15  # seconds; TIMEOUT below is the failure kind
 
 TRACKERS = [
     "udp://tracker.opentrackr.org:1337/announce",
@@ -55,7 +55,7 @@ TRACKERS = [
 # ``hosts`` are tried in order (the last one that worked first); ``markers`` must appear on a genuine page.
 
 SCHEMA = {
-    "YTS": {"version": 1, "hosts": ["yts.mx", "yts.am", "yts.rs"], "timeout": 12},
+    "YTS": {"version": 1, "hosts": ["movies-api.accel.li", "yts.pw", "yts.am", "yts.mx"], "timeout": 12},  # the API's announced new base first; yts.mx no longer resolves
     "TPB": {"version": 1, "hosts": ["apibay.org"], "timeout": 12},
     "1337x": {
         "version": 2, "hosts": ["1337x.la", "1337x.to", "1337x.st"], "timeout": 12,
@@ -146,16 +146,37 @@ def magnet(info_hash, name):
 RETRY_STATUS = {408, 425, 429, 500, 502, 503, 504}
 _local = threading.local()  # final_url of the last get() and rows parsed before filtering, per thread
 
+# A second chance for what plain urllib cannot reach (Chrysa sets it to chrysa.unblock's helper; the command line has
+# none). It needs ``remembers(url)`` -> bool, ``fetch_remembered(url, accept, timeout)`` -> text or None (the route
+# stopped working) and ``fetch(url, accept, timeout, error)`` -> text, None when it has nothing to try, or a raise.
+rescue = None
+
 
 def get(url, accept=None, retries=1, ua=UA, timeout=None):
     """GET with the repo's retry rule: back off and retry transient statuses and network errors.
 
-    An anti-bot challenge page (even one served with 403/503) raises ``SourceError(BLOCKED)``.
+    An anti-bot challenge page (even one served with 403/503) raises ``SourceError(BLOCKED)``. When :data:`rescue`
+    is set, a host it already got through goes straight to it, and a failure it can help with is handed to it.
     """
+    helper = rescue
+    if helper is not None and helper.remembers(url):
+        text = helper.fetch_remembered(url, accept, timeout or FETCH_TIMEOUT)
+        if text is not None:
+            return text
+    try:
+        return _direct(url, accept, retries, ua, timeout)
+    except Exception as error:
+        text = helper.fetch(url, accept, timeout or FETCH_TIMEOUT, error) if helper is not None else None
+        if text is None:
+            raise
+        return text
+
+
+def _direct(url, accept, retries, ua, timeout):
     req = urllib.request.Request(url, headers={"User-Agent": ua, **({"Accept": accept} if accept else {})})
     for attempt in range(retries + 1):
         try:
-            with urllib.request.urlopen(req, timeout=timeout or TIMEOUT) as r:
+            with urllib.request.urlopen(req, timeout=timeout or FETCH_TIMEOUT) as r:
                 data = r.read()
                 if r.headers.get("Content-Encoding") == "gzip":
                     data = gzip.decompress(data)

@@ -796,6 +796,13 @@ class SomniumStore:
             (STALE, version),
         )
 
+    def embeddings_for(self, media_id: int, version: int) -> list[tuple[float, bytes]]:
+        rows = self.connection().execute(
+            "SELECT f.time, f.vector FROM scene_embeddings f JOIN items i ON i.asset_id = f.asset_id"
+            " WHERE i.media_id = ? AND f.version = ? ORDER BY f.time", (media_id, version),
+        )
+        return [(row["time"], bytes(row["vector"])) for row in rows]
+
     def save_moment(self, media_id: int, media_path: str, when: float, end: float | None, title: str, note: str) -> int:
         with self.transaction() as tx:
             return tx.execute(

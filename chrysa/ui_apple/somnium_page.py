@@ -34,6 +34,7 @@ from ..somnium import dialogue, transcription
 from . import icons, theme
 from .pages import SeasonBox
 from .signature import Rule, heading
+from .somnium_posters import PosterView
 from .widgets import PlayButton, SmoothScrollArea, paint_placeholder
 
 KICKER_TRACKING = 1.6
@@ -923,7 +924,12 @@ class _TitleView(SmoothScrollArea):
         actions.setSpacing(12)
         actions.addWidget(self.play)
         actions.addWidget(self.open)
+        posters = QPushButton("Posters")
+        posters.setObjectName("smQuiet")
+        posters.setCursor(Qt.CursorShape.PointingHandCursor)
+        posters.clicked.connect(lambda: self.media_id is not None and page.open_posters(self.media_id))
         actions.addWidget(explorer)
+        actions.addWidget(posters)
         actions.addWidget(subtitles)
         actions.addStretch(1)
         self.spoiler = QLabel()
@@ -1055,7 +1061,8 @@ class _SceneView(SmoothScrollArea):
         layout.addWidget(Rule())
         self.sheet = ContactSheet(host.images, "scenes")
         self.sheet.activated.connect(lambda payload: host.play_at(*payload))
-        self.sheet.menuRequested.connect(page.moment_menu)
+        self.sheet.menuRequested.connect(page.scene_menu)
+        self.ends: dict[float, float] = {}
         layout.addWidget(self.sheet)
         layout.addStretch(1)
         self.setWidget(content)
@@ -1087,6 +1094,9 @@ class _SceneView(SmoothScrollArea):
             note += f" · {hidden} hidden by spoiler protection"
         elif not groups:
             note = "Shot boundaries will appear here once Somnium has analysed this video."
+        if groups:
+            note += " · Right-click a scene to create a poster from it"
+        self.ends = {group.start: group.end for group in groups}
         self.note.setText(note)
         self.reveal_button.setVisible(bool(hidden))
         self.shots.setEnabled(bool(groups or hidden))
@@ -1182,7 +1192,10 @@ class SomniumPage(QWidget):
         self.dialogue_view = _DialogueView(host, self)
         self.scene_view = _SceneView(host, self)
         self.visual_view = _VisualSearch(host, self)
-        for view in (self.state, self.overview, self.title_view, self.dialogue_view, self.scene_view, self.visual_view):
+        self.poster_view = PosterView(host, self)
+        self._poster_return: QWidget | None = None
+        for view in (self.state, self.overview, self.title_view, self.dialogue_view, self.scene_view, self.visual_view,
+                     self.poster_view):
             self.views.addWidget(view)
         self.scope = SeasonBox(icon_colour=theme.SILVER)
         self.scope.setMaximumWidth(145)
@@ -1206,6 +1219,12 @@ class SomniumPage(QWidget):
         bar.addWidget(heading("Cinematic Atelier", "smTitle"), 1, Qt.AlignmentFlag.AlignLeft)
         bar.addWidget(self.scope)
         bar.addWidget(self.search, 1)
+        posters = QPushButton("Posters")
+        posters.setObjectName("smQuiet")
+        posters.setCursor(Qt.CursorShape.PointingHandCursor)
+        posters.setToolTip("Poster Studio: posters and wallpapers from your library")
+        posters.clicked.connect(lambda: self.open_posters())
+        bar.addWidget(posters)
         analysis = QToolButton()
         analysis.setIcon(icons.icon("settings", theme.SILVER))
         analysis.setIconSize(QSize(19, 19))
@@ -1291,6 +1310,9 @@ class SomniumPage(QWidget):
         has_media = any(counts.get(k, 0) for k in ("movie", "episode", "other"))
         studied = service.studied(12) if status.state != "off" else []
         if self.views.currentWidget() is self.scene_view and status.state != "off" and self.scene_view.reload():
+            return
+        if self.views.currentWidget() is self.poster_view and status.state != "off":
+            self._apply_status(status)
             return
         if self.views.currentWidget() is self.title_view and studied and self.title_view.reload():
             pass  # stay where the viewer is
@@ -1520,7 +1542,21 @@ class SomniumPage(QWidget):
             self._scenes_from_library = from_library
             self.views.setCurrentWidget(self.scene_view)
 
+    def open_posters(self, media_id: int | None = None, scene: tuple[float, float] | None = None) -> None:
+        if self.views.currentWidget() is not self.poster_view:
+            self._poster_return = self.views.currentWidget()
+        self.poster_view.open(media_id, scene)
+        self.views.setCurrentWidget(self.poster_view)
+
     def back(self) -> None:
+        if self.views.currentWidget() is self.poster_view:
+            target = self._poster_return if self._poster_return not in (None, self.state) else self.overview
+            self.views.setCurrentWidget(target)
+            if target is self.scene_view:
+                self.scene_view.reload()
+            else:
+                self.reload()
+            return
         if self.views.currentWidget() is self.scene_view:
             self.views.setCurrentWidget(self._scene_return or self.overview)
             if self._scenes_from_library:
@@ -1541,6 +1577,7 @@ class SomniumPage(QWidget):
         menu.addAction("Show Frames").triggered.connect(lambda: self.open_title(media_id))
         menu.addAction("Scene Explorer").triggered.connect(lambda: self.open_scenes(media_id))
         menu.addAction("Cinematic DNA…").triggered.connect(lambda: self._host.show_cinematic_dna(media_id))
+        menu.addAction("Create Posters…").triggered.connect(lambda: self.open_posters(media_id))
         if self._host.somnium.previews_enabled:
             menu.addAction("Preview…").triggered.connect(lambda: self._host.preview_title(media_id))
         menu.addAction("Subtitles…").triggered.connect(lambda: self.subtitle_menu(media_id, position))
@@ -1587,6 +1624,19 @@ class SomniumPage(QWidget):
             target.write_text(transcription.subtitle_text(cues, target.suffix.lower() == ".vtt"), encoding="utf-8")
         except OSError as exc:
             QMessageBox.warning(self, "Could Not Export Subtitles", str(exc))
+
+    def scene_menu(self, payload, position: QPoint) -> None:
+        media_id, start = payload
+        end = self.scene_view.ends.get(start, start + 4.0)
+        menu = QMenu(self)
+        menu.addAction("Create Poster from This Scene").triggered.connect(
+            lambda: self.open_posters(media_id, (start, end)))
+        menu.addSeparator()
+        menu.addAction(f"Play from {format_clock(start)}").triggered.connect(lambda: self._host.play_at(media_id, start))
+        menu.addAction("Save Favourite Moment…").triggered.connect(
+            lambda: self._host.save_favourite_moment(media_id, start))
+        menu.addAction("Open in Chrysa").triggered.connect(lambda: self._host.open_in_chrysa(media_id))
+        menu.exec(position)
 
     def moment_menu(self, payload, position: QPoint) -> None:
         media_id, seconds = payload

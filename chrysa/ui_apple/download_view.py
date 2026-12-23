@@ -34,7 +34,7 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
-from .. import acquire, downloads, linkdl, presentation, releases, search, sources, suggest
+from .. import acquire, downloads, linkdl, presentation, releases, search, sources, suggest, unblock
 from ..history import History
 from ..orb import ScrapingOrb
 from ..search import SearchError, SearchResult
@@ -580,6 +580,7 @@ class DownloadPage(QWidget):
         self.client = downloads.DownloadClient(
             client_dir or downloads.DEFAULT_DIR, self._download_updated, state_file, pipeline=self.pipeline)
         self.client.link_settings = lambda: (self._get(PROXY_SETTING), self._get(BROWSER_SETTING))
+        unblock.install(self.client.link_settings)  # search reuses them when a mirror blocks plain requests
 
         self._download_items: dict[int, tuple[QListWidgetItem | None, DownloadRow]] = {}
         self._titles: dict[str, str] = {}  # target url -> result title, for the download row

@@ -77,6 +77,61 @@ def impersonation_available() -> bool:
         return False
 
 
+# Browser fingerprints to impersonate, in order. yt-dlp's default is the newest Chrome, whose post-quantum TLS hello
+# (larger than one packet) some networks' filters drop: older Chrome and Safari 18 send a classic one.
+TARGETS = ("", "chrome-116", "safari-18.0", "chrome-110")
+_working_target: str | None = None  # the target that last got through on this network
+
+
+def impersonate_targets() -> list[str]:
+    """:data:`TARGETS` with the one that last worked first (``""`` is yt-dlp's default choice)."""
+    with _lock:
+        good = _working_target
+    return [good] + [t for t in TARGETS if t != good] if good is not None else list(TARGETS)
+
+
+def target_worked(target: str) -> None:
+    global _working_target
+    with _lock:
+        _working_target = target
+
+
+def impersonate_target(name: str = ""):
+    """The ``ImpersonateTarget`` for one of :data:`TARGETS`."""
+    target = load().networking.impersonate.ImpersonateTarget
+    return target.from_str(name) if name else target()
+
+
+def _cookie_stores() -> dict[str, list[Path]]:
+    home = Path.home()
+    config = home / ".config"
+    firefox = [home / ".mozilla/firefox", home / "snap/firefox/common/.mozilla/firefox",
+               home / ".var/app/org.mozilla.firefox/.mozilla/firefox"]
+    return {
+        "firefox": [p for root in firefox for p in root.glob("*/cookies.sqlite")],
+        "chrome": list((config / "google-chrome").glob("*/Cookies")),
+        "chromium": list((config / "chromium").glob("*/Cookies")) + list((home / "snap/chromium/common/chromium").glob("*/Cookies")),
+        "brave": list((config / "BraveSoftware/Brave-Browser").glob("*/Cookies")),
+        "edge": list((config / "microsoft-edge").glob("*/Cookies")),
+        "vivaldi": list((config / "vivaldi").glob("*/Cookies")),
+        "opera": list((config / "opera").glob("Cookies")),
+    }
+
+
+def detect_browser() -> str:
+    """The installed browser used most recently, as yt-dlp names it, or ``""`` (so sign-ins need no setting)."""
+    newest, best = 0.0, ""
+    for name, paths in _cookie_stores().items():
+        for path in paths:
+            try:
+                mtime = path.stat().st_mtime
+            except OSError:
+                continue
+            if mtime > newest:
+                newest, best = mtime, name
+    return best
+
+
 def js_runtime() -> str | None:
     """A JavaScript runtime other than yt-dlp's default (deno) that is installed, as yt-dlp names it."""
     if shutil.which("deno"):

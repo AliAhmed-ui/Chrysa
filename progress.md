@@ -387,3 +387,94 @@ Signature and Phase 2–7 work exists only as uncommitted changes on `redesign/c
    Signature).
 4. Phase 2–7 items that are still open: full-library dialogue latency and cue-to-VLC offset, full-library
    visual search quality, GPU inference and the Joker yield workflow on live hardware.
+
+## JARVIS integration · 2026-12-15
+
+JARVIS searches the local library and subtitles and uses the Chrysa bridge for playback control while the app is running. The MK.II handoff records live verification.
+
+## Veil search: yt-dlp routes past blocked mirrors (Claude, 2026-12-16)
+
+- `chrysa/unblock.py` (new) gives `bd.get` a second chance through yt-dlp's networking (`bd.rescue`, set by both
+  Veil pages; the `bd.py` command line stays standard-library only). Anti-bot page / 403: browser impersonation
+  (curl_cffi), then plus the Paste Link browser's cookies (`cf_clearance`), then the Paste Link proxy. DNS failure /
+  connection reset: the Paste Link proxy, then a private Tor route over `socks5h` (started in the background on the
+  first such failure, used from the next search on). 429, timeouts and server errors are left alone. The route that
+  worked is remembered per host for the session; `geoproxy.running()` was added.
+- Tests: `test_sources.Unblock` +11, `Failures` now pins `bd.rescue = None`. Sources, linkdl and Veil UI suites:
+  169 tests OK.
+- Live (this machine): impersonated fetch of 1337x.la works. 1337x.to is DNS-blocked here, and Tor stalls at
+  "Bootstrapped 10%" on this network (Tor itself is blocked), so the Tor route could not be proven live; it needs
+  bridges or the user's proxy. A real Cloudflare challenge was not available to test against (none were served).
+
+### Follow-up: DNS-over-HTTPS, fingerprint rotation, zero-config cookies (Claude, 2026-12-16)
+
+Rule from the user: Veil must do all recovery by itself; the user only types a search or pastes a link.
+
+- `chrysa/doh.py` (new): wraps `socket.getaddrinfo`; only names the system cannot resolve go to DoH (1.1.1.1,
+  8.8.8.8, 9.9.9.9 by IP), cached for their TTL, and pinned into curl_cffi requests via `CURLOPT_RESOLVE`.
+  Installed by `unblock.install()`, so it covers search and Paste Link in-process.
+- `ytdlp.TARGETS` + `impersonate_targets()/target_worked()`: yt-dlp's default (newest Chrome, post-quantum hello)
+  hangs on this network; chrome-116 / safari-18.0 / chrome-110 work. Search tries them in turn, Paste Link gets a
+  new `impersonate_alt` step after an impersonation hang/reset, and the one that worked goes first everywhere.
+- `ytdlp.detect_browser()`: most recently used browser's cookie store. Used when the Paste Link browser setting is
+  empty, by both search (Cloudflare cookies) and Paste Link (sign-ins).
+- `bd.py` bug fixed: `TIMEOUT = 15` was overwritten by the failure kind `TIMEOUT = "timeout"`, so `get()` without
+  an explicit timeout passed a string to urlopen. Now `FETCH_TIMEOUT`.
+- YTS hosts: `movies-api.accel.li` (the API's announced new base) first; yts.mx is NXDOMAIN; yts.rs dropped (a
+  clone with another JSON layout). YTS search 3.0 s -> 0.9 s.
+- Live here: DoH resolves 1337x.to, but the ISP then resets the TLS connection (SNI block; ECH did not help), and Tor
+  stalls at 10% — so 1337x.to needs a tunnel. 1337x via 1337x.la is fine. Cloudflare WARP is installed but off.
+- Tests: sources 45 OK, linkdl +3; 231 tests across sources/linkdl/Veil UI/smoke/updater OK.
+
+### Follow-up: Tor bridges, automatic (Claude, 2026-12-16)
+
+- WARP tested live with the user's permission (proxy mode, both WireGuard and MASQUE): never connected — the ISP
+  blocks it. Settings restored to `WarpWithDnsOverHttps` / WireGuard / disconnected. Not used by Chrysa.
+- User installed `snowflake-client` and `obfs4proxy`. `geoproxy.proxy_for` now tries plain Tor, then obfs4, then
+  Snowflake (only those installed), each abandoned when bootstrap makes no progress for `STALL_SECONDS`. The way
+  that worked is stored in `~/.cache/chrysa/tor.json` and tried first; once a bridge was needed, plain Tor goes last.
+  Bridge lines: Tor Browser's built-ins from `bridges.torproject.org/moat/circumvention/builtin` (refreshed weekly,
+  validated), with a shipped copy as fallback. `running()` no longer waits behind a start (separate start lock).
+- Live here: plain Tor stalls at 10%; obfs4 and Snowflake both bootstrap (41–60 s, ~90 s including the plain stall
+  the first time). Through Tor, 1337x.to serves a Cloudflare challenge (403), so it stays out of reach; the route
+  matters for geo-blocked Paste Link videos.
+- Tests: linkdl TorRoute +6 (real Tor test now passes via bridges in ~38 s). Pre-existing, not from this work:
+  `test_apple_paste_link` / `test_apple_download_mode` segfault in PyQt teardown at interpreter exit after all tests
+  pass (reproduced on a clean HEAD worktree, 3 of 4 runs).
+
+## Somnium ▸ Posters (Claude, 2026-12-22)
+
+- **Where.** A *Posters* button in the Somnium header (next to the analysis settings), *Posters* on a title's frame
+  sheet, *Create Posters…* in a title's context menu, and *Create Poster from This Scene* in Scene Explorer's
+  context menu (opens Posters with the scene preselected and starts at once). `ui_apple/somnium_posters.py`
+  (`PosterView`, `PosterGallery`, `PosterPreview`, `PosterJob`, `ExportJob`); wired in `somnium_page.py`.
+- **Engine** `somnium/poster_studio.py`: scout (Somnium's timeline thumbnails + chosen frames, capped at 480, scored
+  at their small size; else shot midpoints; scenes sample ±12 s at shot midpoints and every 0.75 s) → verify
+  (64 decodes at 512 px from the original: re-blur sharpness relative to the title, transitions from the shots table,
+  burned-in text bands, crushed/clipped exposure, readable structure after lifting shadows; Cinematic DNA brightness
+  sets the dark floor) → frame (vectorised search over every 2:3 or 16:9 window at three scales: subject retention,
+  edge clipping, placement, subject size, balance, a quiet type zone) → rank (light, colour, clarity, clean
+  background, single dominant subject, depth; optional CLIP crop embeddings + a small prompt-based appeal z-score when
+  the CLIP pack is installed; text prompts cached as `clip-v1/poster-prompts-v1.npy`) → refine to the sharpest
+  instant within the shot → greedy variety (same shot, look, CLIP similarity) → decode the picks at full resolution.
+  Saliency is a boundary-contrast prior × fine detail × mild centre bias, with flat near-white light sources damped.
+  Selective: when ≥3 picks score ≥ 0.76 weaker ones are dropped; fewer than 3 → the best available plus a note and
+  *Scan More* / *Choose a Scene*. Spoiler protection limits whole-title scans of unfinished titles.
+- **Art** `somnium/poster_art.py`: headline in the open zone, restrained billing, or text-free; placement verified
+  against the crop's own saliency/detail (padded), colour light/dark tinted from the palette with contrast checked
+  against the real background. Cormorant Garamond for most frames, tracked Inter capitals for hard-lit low-colour ones.
+  Export decodes the crop from the original with Lanczos at the chosen size and sets the type at that size
+  (PNG/JPEG). Sizes are labelled native / upscaled N× / downscaled. Library covers are never written.
+- **Resources.** CPU only (no GPU lease needed); ffmpeg at nice 10 + idle I/O; 3 decoders, 1 while Chrysa plays.
+  Cancel at any point. A full title takes ~30–50 s here.
+- **Verified** on Heat (action/landscape, indexed), Blade Runner 2049 (dark; no index → shot-free path), The Proposal
+  (dialogue-heavy, indexed), When Harry Met Sally (damaged file: 31 of 64 frames undecodable, picks from the intact
+  part; a scene inside the damaged part reports the damage). Contact sheets compared picks with next-best, lowest
+  passing and rejected frames; exports inspected at 1000×1500 and 1920×1080. Fixes made from that review:
+  boundary-prior saliency (crops missed faces), relative subject retention in crop scoring, emitter damping,
+  rebalanced image strength (clutter, dominance), zone calibration (everything had become billing), padded overlap.
+- Tests: `tests/test_poster_studio.py` (14: judging, crop, variety, sizes, art direction, pipeline on a generated
+  video incl. cancel and an unreadable file, Posters view generate → preview → save, Scene Explorer → Posters).
+- **Known limits.** No face or object knowledge by design, so a light source or a bright texture can still win a
+  crop (seen once on Blade Runner: a wall lamp). Posters from 2.39:1 1080p sources are ~534×800 native; larger sizes
+  are honest upscales. The CLIP appeal signal favours people over abstract silhouettes, so it is weighted lightly.

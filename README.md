@@ -20,7 +20,9 @@ same path and start in a fraction of a second.
 
 Browsing, playing, resuming, local searching and scanning your library work offline. Chrysa goes online only:
 
-1. **In Veil** (search, or Paste Link), and only after you press *Allow Internet Access*.
+1. **In Veil** (search, or Paste Link), and only after you press *Allow Internet Access*. When a site is blocked,
+   Veil retries by itself: browser impersonation, your browser's cookies, DNS-over-HTTPS (only for names your
+   system cannot resolve), your proxy, then Tor. Nothing to configure.
 2. **When you press *Fetch Subtitles*** (subtitles are searched online and saved next to the video).
 3. **When you press *Fetch Details*** (plots, ratings and artwork from TVMaze and Wikipedia;
    only titles are sent).
@@ -69,6 +71,14 @@ its pictures. Frame analysis and dialogue search work without downloading a mode
 - **Discover and watch.** Movie and episode details can open Cinematic DNA, Find Similar, and silent
   previews. The Library can show Atmosphere and Tonight’s Selection shelves. In playback, **R** replays
   dialogue, **C** opens playback actions, and **Ctrl+M** saves a favourite moment.
+- **Posters.** Open *Posters* in the Somnium header, on a title's sheet, from a title's context menu, or choose
+  *Create Poster from This Scene* in Scene Explorer. Somnium looks through the whole film (or one scene) on this
+  computer, rejects blurry, mid-transition, burned-in-text and badly exposed frames, finds the best 2:3 poster or
+  16:9 wallpaper crop of each, and sets a headline in the open space (or leaves it text-free). Preview the
+  gallery, then *Save…* as PNG or JPEG at a size you pick (labelled native, upscaled or downscaled); it is
+  re-rendered from the original video. Your library covers are never overwritten. It uses the CPU only, runs at
+  low priority and stops when you press Cancel. It needs no model; with the CLIP pack installed it also
+  weighs how poster-like a crop looks.
 - **Spoiler protection** (on by default): for anything you have not finished, frames come only from early
   on, or from before where you stopped. A title's sheet tells you how many are hidden.
 - **It stays out of your way.** Analysis pauses the moment you start watching something, while the
@@ -353,10 +363,15 @@ chrysa/
   thumbnails.py  ffmpeg frame grabs            subtitles.py   external subtitle discovery
   models.py      data objects, formatting      metadata.py   TVMaze/Wikipedia plots, art
   cli.py / app.py  entry points
+  unblock.py     Veil's second chance: browser impersonation, cookies, proxy, Tor bridges
+  doh.py         DNS-over-HTTPS for names the system resolver refuses
+  bridge.py      typed local JSON contract for JARVIS (library/scene/subtitle search, playback control)
   somnium/       SOMNIUM: store.py (somnium.db), engine.py (coordinator), worker.py (protocol),
-                 resources.py (when it may work), native.py (find/build the worker)
+                 resources.py (when it may work), native.py (find/build the worker),
+                 poster_studio.py (frame selection), poster_art.py (typography, export),
+                 gpubroker.py (shared GPU lease with JARVIS and Joker)
   ui_apple/      the active GUI: theme, toggle (SOMNIUM | Veil | Chrysa), pages, player, main window,
-                 somnium_page.py, somnium_service.py, somnium_settings.py
+                 somnium_page.py, somnium_service.py, somnium_settings.py, somnium_posters.py
   ui/            the original neon GUI (not used unless design.py selects it)
 native/somnium-worker/  C++23 analysis worker (CMake); its unit tests: build/somnium-worker-tests
 docs/          SOMNIUM_*.md: architecture, analysis, UI, performance, testing, models

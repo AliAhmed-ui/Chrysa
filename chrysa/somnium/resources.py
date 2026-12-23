@@ -37,6 +37,7 @@ class Snapshot:
     playing: bool = False                 # Chrysa is playing a video
     gpu_busy: float | None = None
     vram_available: int | None = None
+    outranked: str | None = None          # a higher-priority app is working (shared broker, gpubroker.py)
 
 
 @dataclass(frozen=True, slots=True)
@@ -132,6 +133,8 @@ class Policy:
 
         if self.latches["playback"].update(snap.playing, not snap.playing, now):
             hold.append(("playback", "Paused while you watch"))
+        if snap.outranked:
+            hold.append(("priority", f"Paused while {snap.outranked} is working"))
 
         mem_low = snap.mem_available is not None and snap.mem_available < limits.mem_floor
         mem_ok = snap.mem_available is None or snap.mem_available > limits.mem_floor * 1.3
@@ -183,6 +186,17 @@ class Policy:
                         "run")
 
 
+def _outranked() -> str | None:
+    """Priority 3 in the shared broker: hold for a foreground/game lease, or while JARVIS is generating."""
+    try:
+        from . import gpubroker
+        rows = gpubroker.blocking(gpubroker.CHRYSA)
+    except (OSError, PermissionError, ValueError):
+        return None
+    row = next((r for r in rows if r["priority"] == gpubroker.FOREGROUND or r["state"] == "busy"), None)
+    return None if row is None else ("JARVIS" if row["holder"] == "jarvis" else row["holder"])
+
+
 class SystemProbe:
     """Reads the system. Each call to :meth:`snapshot` covers the time since the previous call."""
 
@@ -210,6 +224,7 @@ class SystemProbe:
         if not playing and now - self._gpu[0] >= 15.0:
             self._gpu = now, _graphics(self._nvidia)
         snap.gpu_busy, snap.vram_available = self._gpu[1]
+        snap.outranked = _outranked()
         try:
             snap.idle_seconds = self._idle() if self._idle else None
         except Exception:

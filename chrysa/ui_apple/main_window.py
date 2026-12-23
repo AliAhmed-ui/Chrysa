@@ -1153,6 +1153,7 @@ class MainWindow(QMainWindow):
         self.player.shutdown()
         self.download_page.shutdown()
         self.posters.shutdown()
+        self.somnium_page.poster_view.shutdown()
         self.library.set_setting("window_geometry", bytes(self.saveGeometry().toBase64()).decode())
         if self._scan is not None:
             self._scan.requestInterruption()

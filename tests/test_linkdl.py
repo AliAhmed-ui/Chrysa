@@ -198,6 +198,40 @@ class Planner(unittest.TestCase):
         self.assertEqual(self.step(failure, ["impersonate", "cookies"], **kw), "proxy")
         self.assertIsNone(self.step(failure, ["impersonate", "cookies", "proxy"], **kw))
 
+    def test_a_dropped_fingerprint_gets_a_classic_one_next(self):
+        hang = Failure(linkdl.NETWORK, "curl: (28) Connection timed out", frozenset({"timeout", "connect"}))
+        self.assertEqual(self.step(hang, ["impersonate"], impersonation=True), "impersonate_alt")
+        self.assertEqual(self.step(hang, ["impersonate", "impersonate_alt"], impersonation=True), "patient")
+        self.assertEqual(self.step(hang, impersonation=True), "patient")  # only right after impersonation
+
+    def test_impersonation_uses_the_fingerprint_that_worked_and_a_different_classic_one(self):
+        env = self.env(impersonation=True)
+        with mock.patch.object(ytdlp, "_working_target", None):
+            first = linkdl.step_params("impersonate", env)
+            alt = linkdl.step_params("impersonate_alt", env)
+            self.assertEqual(str(first["impersonate"]), "")
+            self.assertEqual(str(alt["impersonate"]), ytdlp.TARGETS[1])
+            ytdlp.target_worked("safari-18.0")
+            self.assertEqual(str(linkdl.step_params("impersonate", env)["impersonate"]), "safari-18.0")
+            self.assertEqual(linkdl.step_params("impersonate", env)["extractor_args"]["generic"]["impersonate"],
+                             ["safari-18.0"])
+
+    def test_the_most_recently_used_browser_is_found_without_a_setting(self):
+        home = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, home, True)
+        old = home / ".config/google-chrome/Default/Cookies"
+        new = home / ".mozilla/firefox/abc.default/cookies.sqlite"
+        for path, mtime in ((old, 1_000), (new, 2_000)):
+            path.parent.mkdir(parents=True)
+            path.write_bytes(b"")
+            os.utime(path, (mtime, mtime))
+        with mock.patch.object(Path, "home", return_value=home):
+            self.assertEqual(ytdlp.detect_browser(), "firefox")
+            self.assertEqual(Environment.detect().cookies_browser, "firefox")
+            self.assertEqual(Environment.detect(cookies_browser="chrome").cookies_browser, "chrome")  # a pick wins
+        with mock.patch.object(Path, "home", return_value=home / "nobody"):
+            self.assertEqual(ytdlp.detect_browser(), "")
+
     def test_format_relaxes_once_and_youtube_js_uses_an_installed_runtime(self):
         self.assertEqual(self.step(Failure(linkdl.FORMAT, "x")), "relax_format")
         self.assertIsNone(self.step(Failure(linkdl.FORMAT, "x"), ["relax_format"]))
@@ -222,6 +256,93 @@ class Planner(unittest.TestCase):
 
 
 class TorRoute(unittest.TestCase):
+    def setUp(self):
+        home = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, home, True)
+        patcher = mock.patch.object(geoproxy, "STATE_FILE", home / "tor.json")  # never this machine's real memory
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def programs(self, *names):
+        found = {"tor": "/usr/bin/tor", **{n: f"/usr/bin/{n}" for n in names}}
+        return mock.patch.object(geoproxy.shutil, "which", side_effect=found.get)
+
+    def test_bridges_are_offered_only_when_their_program_is_installed(self):
+        with self.programs():
+            self.assertEqual(geoproxy.available(), ["direct"])
+        with self.programs("obfs4proxy", "snowflake-client"):
+            self.assertEqual(geoproxy.available(), ["direct", "obfs4", "snowflake"])
+        with self.programs("lyrebird"):
+            self.assertEqual(geoproxy.transport_program("obfs4"), "/usr/bin/lyrebird")
+
+    def test_a_blocked_network_falls_through_to_bridges_and_remembers_the_one_that_worked(self):
+        tried = []
+
+        class Route:
+            port = 9150
+
+            def alive(self):
+                return True
+
+            def stop(self):
+                pass
+
+        def boot(tor, key, way, stop):
+            tried.append(way)
+            return Route() if way == "snowflake" else None  # plain Tor and obfs4 stall here
+        self.addCleanup(geoproxy.stop_all)
+        with self.programs("obfs4proxy", "snowflake-client"), mock.patch.object(geoproxy, "_boot", boot):
+            self.assertEqual(geoproxy.proxy_for(()), "socks5h://127.0.0.1:9150")
+            self.assertEqual(tried, ["direct", "obfs4", "snowflake"])
+            self.assertEqual(geoproxy.proxy_for(()), "socks5h://127.0.0.1:9150")  # already running
+            self.assertEqual(len(tried), 3)
+            geoproxy.stop_all()
+            self.assertEqual(geoproxy.available(), ["snowflake", "obfs4", "direct"])  # straight to it; plain Tor last
+
+    def test_nothing_starting_is_reported_cleanly(self):
+        with self.programs("obfs4proxy"), mock.patch.object(geoproxy, "_boot", return_value=None), \
+                self.assertRaises(geoproxy.TorUnavailable):
+            geoproxy.proxy_for(())
+
+    def test_bridged_command_line(self):
+        with self.programs("obfs4proxy"):
+            args = geoproxy.tor_args("/usr/bin/tor", 9050, Path("/tmp/x"), ("us",), "obfs4", ["obfs4 1.2.3.4:443 FP cert=x"])
+            plain = geoproxy.tor_args("/usr/bin/tor", 9050, Path("/tmp/x"), (), "direct")
+        self.assertIn("--UseBridges", args)
+        self.assertEqual(args[args.index("--ClientTransportPlugin") + 1], "obfs4 exec /usr/bin/obfs4proxy")
+        self.assertEqual(args[args.index("--Bridge") + 1], "obfs4 1.2.3.4:443 FP cert=x")
+        self.assertEqual(args[args.index("--ExitNodes") + 1], "{us}")
+        self.assertNotIn("--UseBridges", plain)
+
+    def test_bridge_lines_are_refreshed_checked_and_fall_back_to_the_shipped_ones(self):
+        fresh = {"obfs4": ["obfs4 9.9.9.9:1 AB cert=y iat-mode=0", "evil\nline", 3], "snowflake": [], "meek": ["meek_lite x"]}
+        self.assertEqual(geoproxy.bridges("obfs4", fetch=lambda: fresh), ["obfs4 9.9.9.9:1 AB cert=y iat-mode=0"])
+        self.assertEqual(geoproxy.bridges("snowflake", fetch=lambda: fresh), geoproxy.BUILTIN_BRIDGES["snowflake"])
+
+        def unreachable():
+            raise OSError("blocked")
+        # the fetched list is cached for a week: no second fetch, and the cached lines are kept
+        self.assertEqual(geoproxy.bridges("obfs4", fetch=unreachable), ["obfs4 9.9.9.9:1 AB cert=y iat-mode=0"])
+        geoproxy.STATE_FILE.unlink()
+        self.assertEqual(geoproxy.bridges("obfs4", fetch=unreachable), geoproxy.BUILTIN_BRIDGES["obfs4"])
+
+    def test_running_never_waits_for_a_start(self):
+        started, release = threading.Event(), threading.Event()
+
+        def slow_boot(tor, key, way, stop):
+            started.set()
+            release.wait(5)
+            return None
+        with self.programs(), mock.patch.object(geoproxy, "_boot", slow_boot):
+            worker = threading.Thread(target=lambda: self.assertRaises(geoproxy.TorUnavailable, geoproxy.proxy_for, ()))
+            worker.start()
+            self.assertTrue(started.wait(2))
+            t0 = time.monotonic()
+            self.assertEqual(geoproxy.running(), "")
+            self.assertLess(time.monotonic() - t0, 0.5)
+            release.set()
+            worker.join(5)
+
     def test_missing_tor_is_reported_cleanly(self):
         with mock.patch.object(geoproxy.shutil, "which", return_value=None):
             self.assertFalse(geoproxy.installed())
@@ -507,6 +628,10 @@ class ThroughTheDownloadClient(unittest.TestCase):
 
     def make_client(self):
         from chrysa import acquire
+
+        patcher = mock.patch.object(ytdlp, "detect_browser", return_value="")  # never this machine's real cookies
+        patcher.start()
+        self.addCleanup(patcher.stop)
 
         self.library_dir = Path(tempfile.mkdtemp(dir=self.tmp))
         self.admitted: list[list[str]] = []

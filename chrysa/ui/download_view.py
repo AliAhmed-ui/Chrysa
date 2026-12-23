@@ -24,7 +24,7 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
-from .. import acquire, downloads, presentation, search, sources
+from .. import acquire, downloads, presentation, search, sources, unblock
 from ..history import History
 from ..orb import ScrapingOrb
 from ..search import SearchError, SearchResult
@@ -361,6 +361,7 @@ class DownloadPage(QWidget):
         self.pipeline = acquire.Pipeline(self.history, on_admitted=self._admitted)
         self.client = downloads.DownloadClient(
             client_dir or downloads.DEFAULT_DIR, self._download_updated, state_file, pipeline=self.pipeline)
+        unblock.install()  # yt-dlp's routes for mirrors that block plain requests
 
         self._download_items: dict[int, tuple[QListWidgetItem | None, DownloadRow]] = {}
         self._titles: dict[str, str] = {}  # target url -> result title, for the download row

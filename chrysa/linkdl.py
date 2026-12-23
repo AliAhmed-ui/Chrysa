@@ -13,8 +13,10 @@ strategy is never used twice, and a failure that no yt-dlp option can fix ends t
 * a proxy error: direct, when the proxy came from the environment; otherwise report the proxy as the problem;
 * geo restriction: the user's proxy as yt-dlp's geo-verification proxy (only the check goes through it), then as the
   proxy for everything; with no proxy, say that one is required (yt-dlp has already tried its X-Forwarded-For trick);
-* authentication / forbidden: the browser cookies the user enabled, read by yt-dlp itself; browser impersonation when
-  the site refused the connection and ``curl_cffi`` is installed;
+* authentication / forbidden: the browser cookies of the browser the user picked, or else the one used most recently
+  (read by yt-dlp itself); browser impersonation when the site refused the connection and ``curl_cffi`` is installed,
+  with a classic fingerprint next if the network drops the first one (the one that works is remembered);
+* a name the local DNS blocks never reaches this planner: :mod:`chrysa.doh` answers it over HTTPS;
 * a missing format: relax the selection once; a YouTube sign-in/JS-challenge failure: enable the installed
   JavaScript runtime; HLS fragment failures: patient retry, then ffmpeg for HLS.
 """
@@ -241,7 +243,7 @@ class Environment:
     """What the user and this machine offer a retry: configured proxy/cookies and installed capabilities."""
 
     proxy: str = ""  # a proxy the user configured (never invented, never a third party's)
-    cookies_browser: str = ""  # a browser the user allowed yt-dlp to read cookies from
+    cookies_browser: str = ""  # the browser yt-dlp may read cookies from: the user's pick, else the one used last
     system_proxy: bool = False  # the environment already routes through a proxy (yt-dlp honours it by itself)
     impersonation: bool = False  # curl_cffi is installed
     js_runtime: str | None = None  # an installed JavaScript runtime that yt-dlp does not enable by default
@@ -253,7 +255,7 @@ class Environment:
     @classmethod
     def detect(cls, proxy: str = "", cookies_browser: str = "") -> Environment:
         env = urllib.request.getproxies()
-        return cls(proxy=proxy, cookies_browser=cookies_browser,
+        return cls(proxy=proxy, cookies_browser=cookies_browser or ytdlp.detect_browser(),
                    system_proxy=any(k in env for k in ("http", "https", "socks", "all")),
                    impersonation=ytdlp.impersonation_available(), js_runtime=ytdlp.js_runtime(), resolves=_resolves,
                    tor=geoproxy.installed())
@@ -276,6 +278,8 @@ def next_step(failure: Failure, applied: list[str], env: Environment, host: str 
 
     kind = failure.kind
     if kind == NETWORK:
+        if applied and applied[-1] == "impersonate" and env.impersonation:
+            return "impersonate_alt"  # the network dropped that fingerprint (a hang or reset): try a classic one
         if failure.has("dns"):
             return None  # the name does not resolve: neither patience nor IPv4 changes that
         if failure.has("ipv6") and "ipv6" not in applied and "ipv4" not in applied:
@@ -335,10 +339,11 @@ STEP_TEXT = {
     "direct": ("The proxy didn't respond. Trying a direct connection…", "direct connection, system proxy off"),
     "proxy": ("Trying through your proxy…", "configured proxy"),
     "geo_proxy": ("This looks region-locked. Checking through your proxy…", "configured proxy for geo-verification"),
-    "tor": ("This looks region-locked. Connecting through a private route — this can take a minute…",
+    "tor": ("This looks region-locked. Connecting through a private route — this can take a minute or two…",
             "private Tor route (exit in the video's region)"),
     "cookies": ("This link needs a signed-in session. Using your browser's…", "browser cookies"),
     "impersonate": ("The site rejected the connection. Trying browser-compatible access…", "browser impersonation"),
+    "impersonate_alt": ("Trying another browser profile…", "browser impersonation, classic fingerprint"),
     "relax_format": ("Trying another quality…", "any available format"),
     "js_runtime": ("Preparing this site's player…", "JavaScript runtime enabled"),
     "hls_ffmpeg": ("Trying another way to fetch the stream…", "ffmpeg for HLS"),
@@ -368,10 +373,10 @@ def step_params(key: str, env: Environment) -> dict:
         return {"proxy": env.tor_route}
     if key == "cookies":
         return {"cookiesfrombrowser": (env.cookies_browser,)}
-    if key == "impersonate":
-        yt_dlp = ytdlp.load()
-        return {"impersonate": yt_dlp.networking.impersonate.ImpersonateTarget(),
-                "extractor_args": {"generic": {"impersonate": [""]}}}
+    if key in ("impersonate", "impersonate_alt"):
+        targets = ytdlp.impersonate_targets()
+        name = targets[0] if key == "impersonate" else next(t for t in targets[1:] if t)
+        return {"impersonate": ytdlp.impersonate_target(name), "extractor_args": {"generic": {"impersonate": [name]}}}
     if key == "relax_format":
         return {"format": "b*"}
     if key == "js_runtime":
@@ -435,7 +440,7 @@ def explain(failure: Failure, env: Environment, applied: list[str], tor_failed: 
                        "Close the browser and try again, or choose another browser.", "cookies", kind)
     if kind == AUTH:
         if "cookies" in applied:
-            return Outcome("Still no access.", "The browser you chose isn't signed in to this site, or its session expired.",
+            return Outcome("Still no access.", "Your browser isn't signed in to this site, or its session expired.",
                            "cookies", kind)
         return Outcome("This link requires access through a logged-in browser session.",
                        "Choose a browser that's signed in to this site.", "cookies", kind)
@@ -624,6 +629,8 @@ def run(url: str, directory: Path, env: Environment, emit: Emit, stop: threading
             if not found:
                 raise yt_dlp.utils.DownloadError("yt-dlp finished without writing a file")
             attempt.ok, attempt.seconds = True, time.monotonic() - t0
+            if "impersonate" in params:
+                ytdlp.target_worked(str(params["impersonate"]))  # search and later links try it first
             result.ok, result.title = True, (info or {}).get("title") or state["title"]
             result.names = sorted({Path(p).relative_to(directory).parts[0] for p in found})
             result.paths = sorted(set(found) | seen_paths)
