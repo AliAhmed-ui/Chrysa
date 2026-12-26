@@ -45,8 +45,7 @@ _HIDE_AFTER_MS = 2500
 _HUD_MS = 500
 _TOP_HEIGHT = 46
 _BOTTOM_HEIGHT = 82
-_OVERLAY_GAP = 18
-_OVERLAY_WIDTH = 1320
+_TOP_WIDTH = 640
 _SKIP_MARGIN = 28  # from the right edge, at the 720 p reference size
 _SKIP_GAP = 14  # above the control bar
 _INTRO_LEAD = 0.5  # the button appears this long before the detected intro starts
@@ -479,13 +478,12 @@ class PlayerPage(QWidget):
         self._hud.raise_()
 
     def _position_chrome(self) -> None:
-        width = max(1, min(_OVERLAY_WIDTH, self.width() - 2 * _OVERLAY_GAP))
-        left = (self.width() - width) // 2
-        top_width = min(width, 640)
-        top = round(-_TOP_HEIGHT + self._chrome_level * (_TOP_HEIGHT + _OVERLAY_GAP))
-        bottom = round(self.height() - self._chrome_level * (_BOTTOM_HEIGHT + _OVERLAY_GAP))
-        self.top_bar.setGeometry(left, top, top_width, _TOP_HEIGHT)
-        self.controls.setGeometry(left, bottom, width, _BOTTOM_HEIGHT)
+        """Flush with the window: the back button and title in the top left corner, the controls along the bottom edge."""
+        width = max(1, self.width())
+        top = round((self._chrome_level - 1) * _TOP_HEIGHT)
+        bottom = round(self.height() - self._chrome_level * _BOTTOM_HEIGHT)
+        self.top_bar.setGeometry(0, top, min(width, _TOP_WIDTH), _TOP_HEIGHT)
+        self.controls.setGeometry(0, bottom, width, _BOTTOM_HEIGHT)
 
     def _set_chrome_level(self, value) -> None:
         self._chrome_level = float(value)
@@ -749,7 +747,7 @@ class PlayerPage(QWidget):
         control = self._skip_intro
         control.move(
             self.width() - control.width() - round(_SKIP_MARGIN * scale),
-            self.height() - _BOTTOM_HEIGHT - _OVERLAY_GAP - round(_SKIP_GAP * scale) - control.pill_height(),
+            self.height() - _BOTTOM_HEIGHT - round(_SKIP_GAP * scale) - control.pill_height(),
         )
 
     def refresh_intro(self, media_id: int) -> None:

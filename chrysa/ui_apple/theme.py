@@ -368,8 +368,7 @@ QMessageBox QLabel {{ color: {TEXT_SOFT}; font-size: {px['body']}px; }}
 
 /* ---- player ---- */
 #playerBar {{
-    background: {rgba(SCREEN_BLACK, 0.94)}; border: 1px solid {rgba(TEXT, 0.16)};
-    border-radius: {RADIUS_M}px;
+    background: {rgba(SCREEN_BLACK, 0.94)}; border: none;
 }}
 #playerTitle {{ color: {TEXT}; font-size: {px['headline']}px; font-weight: 600; }}
 #playerNote {{ color: {TEXT_DIM}; font-size: {px['callout']}px; }}

@@ -478,3 +478,19 @@ Rule from the user: Veil must do all recovery by itself; the user only types a s
 - **Known limits.** No face or object knowledge by design, so a light source or a bright texture can still win a
   crop (seen once on Blade Runner: a wall lamp). Posters from 2.39:1 1080p sources are ~534×800 native; larger sizes
   are honest upscales. The CLIP appeal signal favours people over abstract silhouettes, so it is weighted lightly.
+
+## Player bars and Skip Intro (Claude, 2026-12-25)
+
+- **Bars** (`ui_apple/player.py`): flush with the window. Back button and title in the top left corner, the transport
+  across the full bottom edge (was a centred 1320 px floating panel that covered subtitles). No border or radius.
+- **Skip Intro** missing for Jujutsu Kaisen E1–13: a season with two openings. The final whole-season judgement chained
+  both openings and unrelated score into one 24-episode cluster (any snippet *inside* the opening linked them), rejected
+  it, and overwrote the good results. `intro._same_piece` now also needs comparable lengths; `_main_place` stops a theme
+  repeated over the credits from stretching the interval across the story; finds in the closing credits are ignored.
+- `intro.FEATURES` (cached audio) is now versioned apart from `intro.ALGORITHM` (results): results are redone once
+  without decoding again. Checked on a copy of the library: Jujutsu Kaisen 24/24, Friends S9 0→23,
+  Friends S10 16→17; S7E24 loses a wrong window over its credits.
+- Detection used to run only after a scan, and nothing is scanned at start-up (deliberate, 727e88a), so the new results
+  never arrived by just opening Chrysa. `MainWindow` now queues `intros.queue_missing` at launch (no scan). A download
+  admitted while a scan runs now always queues another scan. Checked with the real window on a copy of the library:
+  the button appears during playback, skips, and matches E1, 7, 13, 14 and 24.

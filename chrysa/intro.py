@@ -57,7 +57,8 @@ BANDS = 32
 FLOOR = 1e-3  # relative energy floor (-30 dB re the frame average)
 LOCAL_FRAMES = 51  # the surrounding ~10 s is subtracted: what music of any kind shares with the speech around it goes
 QSCALE = 12.0  # features are stored as int8 at 1/12 of a log unit
-ALGORITHM = 4  # bump when detection changes: cached features and results are then recomputed
+FEATURES = 4  # bump when the features above change: every episode is then decoded again
+ALGORITHM = 5  # bump when detection changes: results are then worked out again, from the cached features
 MAX_AUDIO_SECONDS = 4 * 3600
 
 # --- matching ---------------------------------------------------------------
@@ -71,10 +72,13 @@ MIN_SEGMENT_SECONDS = 10.0
 MIN_SEGMENT_FRAMES = int(MIN_SEGMENT_SECONDS / HOP_SECONDS)
 REFINE_FRAMES = 40  # how far (8 s) boundaries may move when placed exactly
 MAX_PEAKS = 12  # offsets examined per episode pair
+SAME_PIECE_LENGTH = 0.4  # two finds in an episode are one piece only if the shorter is at least this share of the longer
+SAME_PLACE_GAP = int(20 / HOP_SECONDS)  # finds of one piece this close together in an episode are one place
 PEAK_SEPARATION = int(1.6 / HOP_SECONDS)  # only a peak's own sharp neighbourhood: another recurring piece may sit a few seconds away
 
 # --- judgement --------------------------------------------------------------
 MIN_CONFIDENCE = 0.62  # below this nothing is shown
+MIN_OUTRO_SCORE = 0.1  # an episode's own find must be at least this far from its end (see outro_score)
 END_SAFETY = 0.3  # seconds: the skip lands this much before the matched end, never inside the story
 SEED_EPISODES = 6  # episodes judged together before the rest are matched against the result
 
@@ -494,6 +498,26 @@ def _overlap_ratio(a: _Occurrence, b: _Occurrence) -> float:
     return inside / min(a.end - a.start, b.end - b.start) if inside > 0 else 0.0
 
 
+def _same_piece(a: _Occurrence, b: _Occurrence) -> bool:
+    """Whether two occurrences in one episode are the same recurring audio.
+
+    Being inside the other is not enough: a few seconds of background music that happen to resemble a bar of the
+    opening would tie the opening to everything that music matches, and with enough episodes the season's openings
+    and its score end up in one meaningless cluster.
+    """
+    shorter, longer = sorted((a.end - a.start, b.end - b.start))
+    return shorter >= SAME_PIECE_LENGTH * longer and _overlap_ratio(a, b) >= 0.8
+
+
+def _main_place(mine: list[_Occurrence]) -> list[_Occurrence]:
+    """The occurrences at the place with the most matched audio (the earliest of equals): an episode that plays its
+    theme again over the credits has two, and an interval taken across both would span the story between them.
+    Pieces a few seconds apart are one place: an opening with some of its music replaced is found in parts."""
+    places = [[o for o in mine if o.start < anchor.end + SAME_PLACE_GAP and o.end > anchor.start - SAME_PLACE_GAP]
+              for anchor in sorted(mine, key=lambda o: o.start)]
+    return max(places, key=lambda place: sum((o.end - o.start) * o.sim for o in place))
+
+
 def find_clusters(features: dict[int, Features], should_stop: Callable[[], bool] = lambda: False) -> list[Cluster]:
     """Every recurring piece of audio in the season, each with the episodes it occurs in (unscored)."""
     ids = sorted(features)
@@ -515,7 +539,7 @@ def find_clusters(features: dict[int, Features], should_stop: Callable[[], bool]
     for indices in by_episode.values():  # the same stretch of one episode found against different partners
         for n, i in enumerate(indices):
             for j in indices[n + 1:]:
-                if _overlap_ratio(occurrences[i], occurrences[j]) >= 0.8:
+                if _same_piece(occurrences[i], occurrences[j]):
                     union.union(i, j)
     groups: dict[int, list[_Occurrence]] = {}
     for index, occ in enumerate(occurrences):
@@ -543,7 +567,7 @@ def _members(group: list[_Occurrence], features: dict[int, Features]) -> list[Me
         group = [o for o in group if o.episode not in weak and o.partner not in weak]
     members = []
     for episode in sorted(episodes):
-        mine = [o for o in group if o.episode == episode]
+        mine = _main_place([o for o in group if o.episode == episode])
         starts = sorted(frame_time(o.start) for o in mine)
         ends = sorted(frame_time(o.end) for o in mine)
         # The extent of the opening in this episode is what matched other episodes: partners with shorter or longer
@@ -697,7 +721,9 @@ def analyse(features: dict[int, Features], should_stop: Callable[[], bool] = lam
         if cluster.confidence < MIN_CONFIDENCE:
             rejected.append("rejected: " + label)
             continue
-        free = [m for m in cluster.members if m.episode not in assigned]
+        # An episode in which the theme was only found over its closing credits has no opening to skip.
+        free = [m for m in cluster.members if m.episode not in assigned
+                and outro_score([m.duration - m.end], [m.duration]) > MIN_OUTRO_SCORE]
         if len(free) < 2:
             rejected.append("episodes already explained by a better cluster: " + label)
             continue

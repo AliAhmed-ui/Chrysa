@@ -248,6 +248,25 @@ class Cases(unittest.TestCase):
         for episode, (at, length) in enumerate(((60, 72), (64, 72), (62, 72), (66, 72), (80, 66), (83, 66), (85, 66), (81, 66)), 1):
             self.assertIntro(result, episode, at, length)
 
+    def test_a_snippet_inside_the_opening_does_not_tie_it_to_the_score(self):
+        # Ten seconds of score that resemble a bar of the opening also occur elsewhere, in episodes with another opening.
+        opening, snippet = intro._Occurrence(1, 100, 550, 0.9, 2), intro._Occurrence(1, 200, 255, 0.4, 7)
+        self.assertEqual(intro._overlap_ratio(opening, snippet), 1.0)
+        self.assertFalse(intro._same_piece(opening, snippet))
+        self.assertTrue(intro._same_piece(opening, intro._Occurrence(1, 100, 350, 0.9, 3)))  # a shorter cut of it
+
+    def test_a_theme_repeated_over_the_credits_is_not_joined_to_the_opening(self):
+        occurrences = []
+        for a in (1, 2, 3):
+            for b in (1, 2, 3):
+                if a != b:
+                    occurrences.append(intro._Occurrence(a, 300, 550, 0.9, b))
+                    occurrences.append(intro._Occurrence(a, 4000, 4100, 0.9, b))
+        features = {i: intro.Features(np.zeros((10, intro.BANDS), np.int8), 900.0) for i in (1, 2, 3)}
+        for member in intro._members(occurrences, features):
+            self.assertAlmostEqual(member.start, 60, delta=1)
+            self.assertAlmostEqual(member.end, 110, delta=1)
+
     # --- never guess --------------------------------------------------------------------------------------------
 
     def test_20_a_low_confidence_match_shows_nothing(self):
@@ -422,8 +441,12 @@ class Season(LibraryCase):
         self.run_jobs()
         self.assertIsNotNone(self.library.intro_for(episode))
         self.library.set_setting("intro_algorithm", intro.ALGORITHM - 1)
-        self.assertEqual(len(self.library.intro_jobs()), 1)  # old results and features were dropped
+        self.assertEqual(len(self.library.intro_jobs()), 1)  # old results were dropped
         self.assertIsNone(self.library.intro_for(episode))
+        self.extracted.clear()
+        self.run_jobs()
+        self.assertIsNotNone(self.library.intro_for(episode))
+        self.assertEqual(self.extracted, [])  # ... and worked out again without decoding anything
 
     def test_unreadable_audio_is_retried_later_not_forever(self):
         intro.extract_features = lambda *a, **k: None

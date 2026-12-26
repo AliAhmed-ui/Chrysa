@@ -621,7 +621,7 @@ class MainWindow(QMainWindow):
         if self._closing:
             return
         if self._scan is not None:
-            self._rescan_queued = self._rescan_queued or manual
+            self._rescan_queued = True  # whatever asked may have arrived after this scan passed its folder
             return
         self._scan = ScanWorker(self.library, retry_failed=manual, parent=self)
         self._scan_was_manual = manual

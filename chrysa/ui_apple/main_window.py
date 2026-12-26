@@ -394,6 +394,9 @@ class MainWindow(QMainWindow):
         self.show_tab("home")
         # Somnium starts after the window is up and never on the way to it; it may take its time.
         QTimer.singleShot(1500, self.somnium.start)
+        # Nothing is scanned at start-up, but episodes already in the library may still wait for their intro:
+        # an analysis cut short by closing Chrysa, or results dropped because the detection improved.
+        QTimer.singleShot(1500, self.intros.queue_missing)
 
     # ---------------------------------------------------------- navigation
 
@@ -740,7 +743,7 @@ class MainWindow(QMainWindow):
         if self._closing:
             return
         if self._scan is not None:
-            self._rescan_queued = self._rescan_queued or manual
+            self._rescan_queued = True  # whatever asked may have arrived after this scan passed its folder
             return
         self._scan = ScanWorker(self.library, retry_failed=manual, parent=self)
         self._poster_scanning, self._poster_waiting = self._poster_waiting, []

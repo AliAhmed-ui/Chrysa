@@ -6,6 +6,7 @@ it checks that the window builds, fills its pages from a library and navigates.
 
 import os
 import unittest
+from unittest import mock
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
@@ -19,6 +20,7 @@ try:
     from chrysa.ui_apple import theme
     from chrysa.ui_apple.main_window import MainWindow
     from chrysa.ui_apple.pages import season_name
+    from chrysa.ui_apple.services import IntroService
 
     HAVE_QT = True
 except ImportError:  # pragma: no cover - PyQt6 is a hard requirement of the app itself
@@ -231,6 +233,22 @@ class BrowsingWindow(LibraryCase):
         self.wait_for(lambda: not window.is_scanning and window.pages.currentWidget() is window.home)
         self.assertEqual(self.titles(window.home.collection_grids["shows"]), [])
         self.assertTrue(window.home.collection_grids["shows"].parentWidget().isHidden())
+
+    def test_intros_are_looked_for_at_launch_without_a_scan(self):
+        with mock.patch.object(IntroService, "queue_missing") as queue:
+            window = MainWindow(self.library)
+            self.addCleanup(window.close)
+            self.wait_for(lambda: queue.called)
+            self.assertFalse(window.is_scanning)
+
+    def test_a_download_finishing_during_a_scan_is_scanned_afterwards(self):
+        window = self.window
+        window.rescan(manual=True)
+        self.assertTrue(window.is_scanning)
+        make_tree(self.media, {"Dune (2021) [1080p]/Dune.2021.1080p.mp4": 2 * GB})
+        window._media_admitted([self.media / "Dune (2021) [1080p]" / "Dune.2021.1080p.mp4"])
+        self.assertTrue(window._rescan_queued)
+        self.wait_for(lambda: not window.is_scanning and "Dune" in {m.title for m in self.library.movies()})
 
     def test_signature_renders_home_and_collection_without_theme_switch(self):
         window = self.window

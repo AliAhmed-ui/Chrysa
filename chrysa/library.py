@@ -667,11 +667,13 @@ class Library:
     # --------------------------------------------------------------- intros
 
     def _intro_version_check(self) -> None:
-        """Results and cached features of an older detection are dropped, so the seasons are analysed again."""
+        """Results of an older detection are dropped, so the seasons are analysed again (cached features that are
+        still current are kept: nothing has to be decoded twice)."""
         if self.setting("intro_algorithm") != str(intro.ALGORITHM):
             with self.db.transaction() as tx:
-                for table in ("episode_intros", "season_intro_profiles", "intro_features"):
+                for table in ("episode_intros", "season_intro_profiles"):
                     tx.execute(f"DELETE FROM {table}")
+                tx.execute("DELETE FROM intro_features WHERE analysis_version != ?", (intro.FEATURES,))
             self.set_setting("intro_algorithm", intro.ALGORITHM)
 
     def intro_for(self, media: Media) -> tuple[float, float] | None:
@@ -690,7 +692,7 @@ class Library:
         row = self.db.connection().execute(
             "SELECT size, analysis_version, duration, frames, data FROM intro_features WHERE media_id = ?", (media.id,)
         ).fetchone()
-        if row is None or row["size"] != media.size or row["analysis_version"] != intro.ALGORITHM:
+        if row is None or row["size"] != media.size or row["analysis_version"] != intro.FEATURES:
             return None
         try:
             return intro.Features.from_blob(row["data"], row["frames"], row["duration"])
@@ -704,7 +706,7 @@ class Library:
             "analysis_version = excluded.analysis_version, duration = excluded.duration, "
             "sample_rate = excluded.sample_rate, frames = excluded.frames, data = excluded.data, "
             "created_at = excluded.created_at",
-            (media.id, media.size, intro.ALGORITHM, features.duration, intro.RATE, features.frames,
+            (media.id, media.size, intro.FEATURES, features.duration, intro.RATE, features.frames,
              features.to_blob(), time.time()),
         )
 
