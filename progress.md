@@ -494,3 +494,5 @@ Rule from the user: Veil must do all recovery by itself; the user only types a s
   never arrived by just opening Chrysa. `MainWindow` now queues `intros.queue_missing` at launch (no scan). A download
   admitted while a scan runs now always queues another scan. Checked with the real window on a copy of the library:
   the button appears during playback, skips, and matches E1, 7, 13, 14 and 24.
+- Released as **1.1.0** (2026-12-26). The version had stayed at 1.0.0 since the start, and a ZIP copy compares only the
+  version (`_check_copy`), so those copies were never told about an update. Raise `chrysa/__init__.py` with every release.
